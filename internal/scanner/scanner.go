@@ -26,7 +26,7 @@ type Store interface {
 	// UpsertVulnerabilitySource and ListVulnerabilitySources maintain the
 	// cross-reference used to tell a scope which sources report a given
 	// GroupKey, so a notification can list all of them.
-	UpsertVulnerabilitySource(ctx context.Context, groupKey, source, vulnID, title, url string) error
+	UpsertVulnerabilitySource(ctx context.Context, groupKey, source, vulnID, title, url, matchText string) error
 	ListVulnerabilitySources(ctx context.Context, groupKey string) ([]models.Ref, error)
 }
 
@@ -169,7 +169,7 @@ func (s *Scanner) notifyScope(ctx context.Context, scope models.Scope, vulns []m
 		// — this is what lets a single notification list every source
 		// that covers a vulnerability instead of sending one message per
 		// source.
-		if err := s.store.UpsertVulnerabilitySource(ctx, groupKey, v.Source, v.ID, v.Title, v.URL); err != nil {
+		if err := s.store.UpsertVulnerabilitySource(ctx, groupKey, v.Source, v.ID, v.Title, v.URL, v.MatchText()); err != nil {
 			s.logger.Error("recording vulnerability source", "group_key", groupKey, "source", v.Source, "error", err)
 		}
 

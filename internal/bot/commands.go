@@ -30,6 +30,7 @@ var commandDescriptions = []commandDescription{
 	{"delsource", "Отключить базу уязвимостей"},
 	{"status", "Текущая конфигурация этого чата/топика"},
 	{"settings", "Настройки кнопками"},
+	{"lookback", "Найти все известные уязвимости по текущим ключевым словам"},
 }
 
 func (b *Bot) registerHandlers() {
@@ -45,6 +46,7 @@ func (b *Bot) registerHandlers() {
 	g.HandleMessage(b.handleDelSource, b.commandFor("delsource"))
 	g.HandleMessage(b.handleStatus, b.commandFor("status"))
 	g.HandleMessage(b.handleSettings, b.commandFor("settings"))
+	g.HandleMessage(b.handleLookback, b.commandFor("lookback"))
 	g.HandleMessage(b.handleUnknownCommand, th.AnyCommandToMe(b.username))
 	g.HandleMessage(b.handlePendingText, th.And(th.AnyMessageWithText(), th.Not(th.AnyCommand())))
 

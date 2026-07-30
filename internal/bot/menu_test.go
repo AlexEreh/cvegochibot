@@ -13,8 +13,9 @@ import (
 // fakeStore is a minimal in-memory Store for testing menu rendering without
 // a real SQLite database.
 type fakeStore struct {
-	keywords map[int]map[string]bool // topicID -> keyword -> present
-	sources  map[int]map[string]bool // topicID -> source -> enabled
+	keywords      map[int]map[string]bool // topicID -> keyword -> present
+	sources       map[int]map[string]bool // topicID -> source -> enabled
+	searchResults []models.LookbackResult // canned response for SearchVulnerabilities
 }
 
 func newFakeStore() *fakeStore {
@@ -72,6 +73,10 @@ func (f *fakeStore) ListSources(_ context.Context, _ int64, topicID int) ([]stri
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func (f *fakeStore) SearchVulnerabilities(_ context.Context, _ []string) ([]models.LookbackResult, error) {
+	return f.searchResults, nil
 }
 
 func testBot(t *testing.T) (*Bot, *fakeStore) {

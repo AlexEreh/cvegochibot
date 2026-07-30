@@ -2,10 +2,13 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/alexereshkin/cvegochibot/internal/models"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -267,10 +270,10 @@ func TestVulnerabilitySources(t *testing.T) {
 		t.Fatalf("expected no cross-references before any upsert, got %v", refs)
 	}
 
-	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx issue", "https://nvd.nist.gov/vuln/detail/CVE-2024-0001"); err != nil {
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx issue", "https://nvd.nist.gov/vuln/detail/CVE-2024-0001", "CVE-2024-0001\nnginx issue"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "fstec", "BDU:2024-00099", "уязвимость nginx", "https://bdu.fstec.ru/vul/2024-00099"); err != nil {
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "fstec", "BDU:2024-00099", "уязвимость nginx", "https://bdu.fstec.ru/vul/2024-00099", "BDU:2024-00099\nуязвимость nginx"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -296,7 +299,7 @@ func TestVulnerabilitySources(t *testing.T) {
 
 	// Re-upserting the same (group_key, source) updates in place rather
 	// than duplicating.
-	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx issue (updated)", "https://nvd.nist.gov/vuln/detail/CVE-2024-0001"); err != nil {
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx issue (updated)", "https://nvd.nist.gov/vuln/detail/CVE-2024-0001", "CVE-2024-0001\nnginx issue (updated)"); err != nil {
 		t.Fatal(err)
 	}
 	refs, err = store.ListVulnerabilitySources(ctx, "CVE-2024-0001")
@@ -318,10 +321,10 @@ func TestPrune(t *testing.T) {
 	if err := store.MarkSeen(ctx, 1, 0, "CVE-2024-0002"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "old", "https://example.com/1"); err != nil {
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "old", "https://example.com/1", "CVE-2024-0001\nold"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0002", "nvd", "CVE-2024-0002", "new", "https://example.com/2"); err != nil {
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0002", "nvd", "CVE-2024-0002", "new", "https://example.com/2", "CVE-2024-0002\nnew"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -382,5 +385,166 @@ func TestVacuum(t *testing.T) {
 	}
 	if err := store.Vacuum(ctx); err != nil {
 		t.Fatalf("Vacuum() error = %v", err)
+	}
+}
+
+// TestOpenMigratesPreExistingDatabase guards the actual upgrade path: a
+// database created before match_text existed must still open cleanly and
+// gain the column, rather than CREATE TABLE IF NOT EXISTS silently leaving
+// the old (matchless) shape in place forever.
+func TestOpenMigratesPreExistingDatabase(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Build the table as it looked before match_text was added.
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("opening legacy db: %v", err)
+	}
+	if _, err := legacy.ExecContext(ctx, `
+		CREATE TABLE vulnerability_sources (
+			group_key  TEXT NOT NULL,
+			source     TEXT NOT NULL,
+			vuln_id    TEXT NOT NULL,
+			title      TEXT NOT NULL,
+			url        TEXT NOT NULL,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (group_key, source)
+		)`); err != nil {
+		t.Fatalf("creating legacy table: %v", err)
+	}
+	if _, err := legacy.ExecContext(ctx,
+		`INSERT INTO vulnerability_sources (group_key, source, vuln_id, title, url) VALUES (?, ?, ?, ?, ?)`,
+		"CVE-2024-0001", "nvd", "CVE-2024-0001", "pre-existing row", "https://example.com",
+	); err != nil {
+		t.Fatalf("seeding legacy row: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("closing legacy db: %v", err)
+	}
+
+	// Opening through the real Store must migrate it, not error out.
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open() on a pre-migration database error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	has, err := hasColumn(ctx, store.db, "vulnerability_sources", "match_text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !has {
+		t.Fatal("expected match_text column to exist after Open()")
+	}
+
+	// The pre-existing row must have survived with an empty match_text
+	// (the column's DEFAULT ''), not been dropped by the migration.
+	refs, err := store.ListVulnerabilitySources(ctx, "CVE-2024-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 1 || refs[0].Title != "pre-existing row" {
+		t.Errorf("ListVulnerabilitySources() = %v, want the pre-existing row intact", refs)
+	}
+
+	// New writes through the migrated store must work normally.
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0002", "nvd", "CVE-2024-0002", "new row", "https://example.com/2", "CVE-2024-0002\nnew row"); err != nil {
+		t.Fatalf("UpsertVulnerabilitySource() after migration error = %v", err)
+	}
+}
+
+func TestSearchVulnerabilities(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	// Same CVE, two sources: must appear once, with both sources listed.
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx buffer overflow", "https://nvd.nist.gov/vuln/detail/CVE-2024-0001", "CVE-2024-0001\nnginx buffer overflow\nnginx"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "fstec", "BDU:2024-00099", "уязвимость nginx", "https://bdu.fstec.ru/vul/2024-00099", "BDU:2024-00099\nуязвимость nginx"); err != nil {
+		t.Fatal(err)
+	}
+	// A match only via a product name, not the title — must still be found
+	// (this is exactly why match_text isn't just the title).
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0002", "nvd", "CVE-2024-0002", "buffer overflow", "https://nvd.nist.gov/vuln/detail/CVE-2024-0002", "CVE-2024-0002\nbuffer overflow\nf5 nginx"); err != nil {
+		t.Fatal(err)
+	}
+	// Unrelated to "nginx" entirely.
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0003", "nvd", "CVE-2024-0003", "openssh issue", "https://nvd.nist.gov/vuln/detail/CVE-2024-0003", "CVE-2024-0003\nopenssh issue\nopenssh"); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := store.SearchVulnerabilities(ctx, []string{"nginx"})
+	if err != nil {
+		t.Fatalf("SearchVulnerabilities() error = %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("got %d results, want 2 (CVE-2024-0001, CVE-2024-0002), got %+v", len(results), results)
+	}
+
+	byKey := make(map[string]models.LookbackResult, len(results))
+	for _, r := range results {
+		byKey[r.GroupKey] = r
+	}
+
+	first, ok := byKey["CVE-2024-0001"]
+	if !ok {
+		t.Fatal("expected CVE-2024-0001 in results")
+	}
+	if !slices.Equal(first.Sources, []string{"fstec", "nvd"}) {
+		t.Errorf("CVE-2024-0001 sources = %v, want [fstec nvd]", first.Sources)
+	}
+
+	if _, ok := byKey["CVE-2024-0002"]; !ok {
+		t.Error("expected CVE-2024-0002 (matched via product name, not title) in results")
+	}
+	if _, ok := byKey["CVE-2024-0003"]; ok {
+		t.Error("did not expect the unrelated openssh CVE in nginx results")
+	}
+}
+
+func TestSearchVulnerabilitiesEmptyKeywords(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx issue", "https://example.com", "CVE-2024-0001\nnginx issue"); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := store.SearchVulnerabilities(ctx, nil)
+	if err != nil {
+		t.Fatalf("SearchVulnerabilities() error = %v", err)
+	}
+	if len(results) != 0 {
+		t.Errorf("got %d results for an empty keyword list, want 0", len(results))
+	}
+}
+
+func TestSearchVulnerabilitiesOrderedNewestFirst(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx older", "https://example.com/1", "nginx older"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0002", "nvd", "CVE-2024-0002", "nginx newer", "https://example.com/2", "nginx newer"); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate the first one so ordering isn't just insertion order.
+	old := time.Now().Add(-time.Hour)
+	if _, err := store.db.ExecContext(ctx, `UPDATE vulnerability_sources SET updated_at = ? WHERE group_key = ?`, old, "CVE-2024-0001"); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := store.SearchVulnerabilities(ctx, []string{"nginx"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("got %d results, want 2", len(results))
+	}
+	if results[0].GroupKey != "CVE-2024-0002" {
+		t.Errorf("results[0] = %q, want the more recently updated CVE-2024-0002 first", results[0].GroupKey)
 	}
 }

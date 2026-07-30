@@ -26,6 +26,7 @@ type Store interface {
 	AddSource(ctx context.Context, chatID int64, topicID int, source string) error
 	RemoveSource(ctx context.Context, chatID int64, topicID int, source string) (bool, error)
 	ListSources(ctx context.Context, chatID int64, topicID int) ([]string, error)
+	SearchVulnerabilities(ctx context.Context, keywords []string) ([]models.LookbackResult, error)
 }
 
 // Bot wires together the Telegram connection, command handlers, and the

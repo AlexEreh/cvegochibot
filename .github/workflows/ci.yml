@@ -32,7 +32,14 @@ jobs:
           go-version-file: go.mod
       - uses: golangci/golangci-lint-action@v6
         with:
-          version: latest
+          # Pinned rather than "latest": golangci-lint refuses to run when
+          # the Go version it was built with is older than the project's
+          # go.mod-targeted version (see go.mod's `toolchain` line), and
+          # "latest" has been observed resolving to a stale cached release
+          # built with an older Go than this project targets. Keep this in
+          # sync with the local dev version (`golangci-lint version`) to
+          # avoid CI and local lint results diverging.
+          version: v2.12.2
 
   sast:
     name: SAST (gosec)

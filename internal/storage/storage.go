@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
@@ -64,11 +66,70 @@ CREATE TABLE IF NOT EXISTS vulnerability_sources (
 	vuln_id    TEXT NOT NULL,
 	title      TEXT NOT NULL,
 	url        TEXT NOT NULL,
+	-- match_text is the same text models.Vulnerability.MatchText() used
+	-- for live keyword matching (ID + title + description + products),
+	-- kept so /lookback can search history with identical semantics
+	-- instead of only matching on the short title.
+	match_text TEXT NOT NULL DEFAULT '',
 	updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	PRIMARY KEY (group_key, source)
 );
 CREATE INDEX IF NOT EXISTS idx_vulnerability_sources_updated_at ON vulnerability_sources(updated_at);
 `
+
+// migrations lists schema changes applied to a database that may already
+// exist from before this column was added — CREATE TABLE IF NOT EXISTS in
+// schema above only creates missing tables, it doesn't add columns to a
+// table that already exists. Each entry is idempotent-safe to re-run (only
+// applied if the column is actually missing).
+var migrations = []struct {
+	table, column, ddl string
+}{
+	{"vulnerability_sources", "match_text", `ALTER TABLE vulnerability_sources ADD COLUMN match_text TEXT NOT NULL DEFAULT ''`},
+}
+
+func applyMigrations(ctx context.Context, db *sql.DB) error {
+	for _, m := range migrations {
+		has, err := hasColumn(ctx, db, m.table, m.column)
+		if err != nil {
+			return fmt.Errorf("storage: checking schema for %s.%s: %w", m.table, m.column, err)
+		}
+		if has {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, m.ddl); err != nil {
+			return fmt.Errorf("storage: adding column %s.%s: %w", m.table, m.column, err)
+		}
+	}
+	return nil
+}
+
+// hasColumn reports whether table already has column. table and column
+// must be trusted, package-internal constants (from the migrations table
+// above) — PRAGMA table_info doesn't support parameter binding for the
+// table name, so this is a fixed-string query, never built from external
+// input.
+func hasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
 
 // Store is a SQLite-backed store for bot subscription state.
 type Store struct {
@@ -98,6 +159,11 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: applying schema: %w", err)
+	}
+
+	if err := applyMigrations(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 
 	return &Store{db: db}, nil
@@ -376,16 +442,18 @@ func (s *Store) ProviderLastRun(ctx context.Context, source string) (time.Time, 
 }
 
 // UpsertVulnerabilitySource records that source reports the vulnerability
-// identified by groupKey (under its own vulnID/title/url), for later
-// cross-referencing. Calling it again for the same (groupKey, source) pair
-// refreshes the stored details rather than duplicating the row.
-func (s *Store) UpsertVulnerabilitySource(ctx context.Context, groupKey, source, vulnID, title, url string) error {
+// identified by groupKey (under its own vulnID/title/url/matchText), for
+// later cross-referencing and for /lookback search. Calling it again for
+// the same (groupKey, source) pair refreshes the stored details rather
+// than duplicating the row.
+func (s *Store) UpsertVulnerabilitySource(ctx context.Context, groupKey, source, vulnID, title, url, matchText string) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO vulnerability_sources (group_key, source, vuln_id, title, url, updated_at)
-		 VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		`INSERT INTO vulnerability_sources (group_key, source, vuln_id, title, url, match_text, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		 ON CONFLICT (group_key, source) DO UPDATE SET
-		 	vuln_id = excluded.vuln_id, title = excluded.title, url = excluded.url, updated_at = excluded.updated_at`,
-		groupKey, source, vulnID, title, url,
+		 	vuln_id = excluded.vuln_id, title = excluded.title, url = excluded.url,
+		 	match_text = excluded.match_text, updated_at = excluded.updated_at`,
+		groupKey, source, vulnID, title, url, matchText,
 	)
 	if err != nil {
 		return fmt.Errorf("storage: upserting vulnerability source: %w", err)
@@ -460,4 +528,92 @@ func (s *Store) ListVulnerabilitySources(ctx context.Context, groupKey string) (
 		return nil, fmt.Errorf("storage: listing vulnerability sources: %w", err)
 	}
 	return refs, nil
+}
+
+// SearchVulnerabilities returns every distinct GroupKey in
+// vulnerability_sources whose stored match_text contains at least one of
+// keywords (case-insensitive substring, same semantics as
+// models.Scope.Matches), newest-first by the most recent update across all
+// of that group's sources. It's the backing query for the /lookback
+// command: unlike live scanning, it searches everything ever recorded —
+// including vulnerabilities that predated a scope's subscription and so
+// were deliberately never sent as a notification (see
+// Scope.PredatesSubscription) — so a chat can browse its full keyword
+// history on demand instead of only what happened to arrive after they
+// subscribed.
+func (s *Store) SearchVulnerabilities(ctx context.Context, keywords []string) ([]models.LookbackResult, error) {
+	lowerKeywords := make([]string, 0, len(keywords))
+	for _, kw := range keywords {
+		if kw = strings.ToLower(strings.TrimSpace(kw)); kw != "" {
+			lowerKeywords = append(lowerKeywords, kw)
+		}
+	}
+	if len(lowerKeywords) == 0 {
+		return nil, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT group_key, source, title, url, match_text, updated_at FROM vulnerability_sources ORDER BY group_key, source`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("storage: searching vulnerabilities: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type group struct {
+		result     models.LookbackResult
+		matchTexts []string
+	}
+	order := make([]string, 0)
+	groups := make(map[string]*group)
+
+	for rows.Next() {
+		var groupKey, source, title, url, matchText string
+		var updatedAt time.Time
+		if err := rows.Scan(&groupKey, &source, &title, &url, &matchText, &updatedAt); err != nil {
+			return nil, fmt.Errorf("storage: scanning vulnerability: %w", err)
+		}
+
+		g, ok := groups[groupKey]
+		if !ok {
+			g = &group{result: models.LookbackResult{GroupKey: groupKey, Title: title, URL: url}}
+			groups[groupKey] = g
+			order = append(order, groupKey)
+		}
+		g.result.Sources = append(g.result.Sources, source)
+		g.matchTexts = append(g.matchTexts, matchText)
+		if updatedAt.After(g.result.Updated) {
+			g.result.Updated = updatedAt
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: searching vulnerabilities: %w", err)
+	}
+
+	out := make([]models.LookbackResult, 0, len(order))
+	for _, key := range order {
+		g := groups[key]
+		if matchesAnyKeyword(g.matchTexts, lowerKeywords) {
+			out = append(out, g.result)
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
+
+	return out, nil
+}
+
+// matchesAnyKeyword reports whether any of matchTexts contains any of
+// lowerKeywords (both already lowercased where required — matchTexts are
+// lowercased here, lowerKeywords must already be).
+func matchesAnyKeyword(matchTexts, lowerKeywords []string) bool {
+	for _, text := range matchTexts {
+		lower := strings.ToLower(text)
+		for _, kw := range lowerKeywords {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
+	}
+	return false
 }

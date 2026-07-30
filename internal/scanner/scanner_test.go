@@ -77,7 +77,7 @@ func (f *fakeStore) ProviderLastRun(_ context.Context, source string) (time.Time
 	return f.lastRun[source], f.ran[source], nil
 }
 
-func (f *fakeStore) UpsertVulnerabilitySource(_ context.Context, groupKey, source, vulnID, title, url string) error {
+func (f *fakeStore) UpsertVulnerabilitySource(_ context.Context, groupKey, source, vulnID, title, url, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	refs := f.vulnSources[groupKey]

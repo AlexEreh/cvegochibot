@@ -189,6 +189,9 @@ func (b *Bot) handleCallbackQuery(ctx *th.Context, query telego.CallbackQuery) e
 		}
 		b.toggleSource(ctx, query, chatID, topicID, messageID, strings.TrimPrefix(data, cbSourceTog))
 
+	case strings.HasPrefix(data, cbLookbackPage):
+		b.showLookbackPage(ctx, query, chatID, topicID, messageID, strings.TrimPrefix(data, cbLookbackPage))
+
 	default:
 		b.answerCallback(ctx, query.ID, "", false)
 	}
