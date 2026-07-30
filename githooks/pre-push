@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Pre-push gate: race-enabled test run as a final safety net before code
+# leaves the machine. The heavier lint/SAST/SCA checks already ran in
+# pre-commit; this focuses on what pre-commit can't easily catch (races).
+set -uo pipefail
+
+if [[ "${SKIP_HOOKS:-0}" == "1" ]]; then
+	echo "pre-push: SKIP_HOOKS=1 set, skipping checks"
+	exit 0
+fi
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root" || exit 1
+
+echo "── pre-push: go build ──────────────────────────────"
+if ! go build ./...; then
+	echo "✘ go build failed; push aborted"
+	exit 1
+fi
+
+echo "── pre-push: go test -race ─────────────────────────"
+if ! go test -race ./...; then
+	echo "✘ go test -race failed; push aborted"
+	exit 1
+fi
+
+echo "✔ pre-push checks passed"
+exit 0

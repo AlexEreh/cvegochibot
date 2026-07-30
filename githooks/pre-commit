@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Pre-commit gate: formatting, vet, lint (SAST), dependency vulnerability
+# scan (SCA), and unit tests. Installed via scripts/install-hooks.sh.
+#
+# Any failure aborts the commit. Set SKIP_HOOKS=1 to bypass in an emergency
+# (not recommended -- prefer fixing the issue).
+set -uo pipefail
+
+if [[ "${SKIP_HOOKS:-0}" == "1" ]]; then
+	echo "pre-commit: SKIP_HOOKS=1 set, skipping all checks"
+	exit 0
+fi
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root" || exit 1
+
+changed_go_files() {
+	git diff --cached --name-only --diff-filter=ACMR -- '*.go'
+}
+
+if [[ -z "$(changed_go_files)" ]]; then
+	echo "pre-commit: no staged Go files, skipping Go checks"
+	exit 0
+fi
+
+status=0
+
+step() {
+	local name="$1"
+	shift
+	echo "── pre-commit: ${name} ──────────────────────────────"
+	if ! "$@"; then
+		echo "✘ ${name} failed"
+		status=1
+		return 1
+	fi
+	echo "✔ ${name} passed"
+	return 0
+}
+
+require_tool() {
+	local tool="$1" install_hint="$2"
+	if ! command -v "$tool" >/dev/null 2>&1; then
+		echo "✘ required tool '${tool}' not found in PATH."
+		echo "   install with: ${install_hint}"
+		status=1
+		return 1
+	fi
+	return 0
+}
+
+# --- gofmt ---
+step "gofmt" bash -c '
+	unformatted="$(gofmt -l $(git diff --cached --name-only --diff-filter=ACMR -- "*.go"))"
+	if [[ -n "$unformatted" ]]; then
+		echo "the following files are not gofmt-formatted:"
+		echo "$unformatted"
+		echo "run: gofmt -w <file>..."
+		exit 1
+	fi
+'
+
+# --- go vet ---
+step "go vet" go vet ./...
+
+# --- golangci-lint (SAST: style, correctness, security lint bundle) ---
+if require_tool golangci-lint "https://golangci-lint.run/welcome/install/"; then
+	step "golangci-lint" golangci-lint run ./...
+fi
+
+# --- gosec (dedicated SAST) ---
+if require_tool gosec "go install github.com/securego/gosec/v2/cmd/gosec@latest"; then
+	step "gosec" gosec -quiet -exclude-generated -exclude-dir=.git ./...
+fi
+
+# --- govulncheck (SCA: known vulnerabilities in stdlib + dependencies) ---
+if require_tool govulncheck "go install golang.org/x/vuln/cmd/govulncheck@latest"; then
+	step "govulncheck" govulncheck ./...
+fi
+
+# --- unit tests ---
+step "go test" go test ./...
+
+if [[ "$status" -ne 0 ]]; then
+	echo ""
+	echo "pre-commit checks failed; commit aborted."
+	echo "fix the issues above, or SKIP_HOOKS=1 git commit ... to bypass (not recommended)."
+	exit 1
+fi
+
+echo ""
+echo "all pre-commit checks passed."
+exit 0

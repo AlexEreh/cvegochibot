@@ -1,0 +1,29 @@
+## Resource-control slice for cvegochibot. Groups the service's cgroup
+## under a memory/CPU/task budget independent of the rest of the host, so a
+## runaway condition (e.g. a much larger FSTEC dump than usual, or a bug)
+## degrades the bot rather than the whole machine.
+##
+## Install: copy alongside cvegochibot.service (see that file's header for
+## the full install sequence); this slice is pulled in automatically via
+## the service's Slice= directive, no separate `systemctl enable` needed.
+
+[Unit]
+Description=Slice for the cvegochibot Telegram vulnerability-tracking bot
+
+[Slice]
+# Hard cap: the cgroup's processes are OOM-killed if total RSS exceeds
+# this, rather than pressuring the rest of the host. MemoryHigh is a
+# throttling soft limit hit first (the kernel reclaims/throttles instead
+# of killing). Raise both if you enable many broad keyword subscriptions
+# across many chats and see OOM kills in `journalctl -u cvegochibot`.
+MemoryMax=512M
+MemoryHigh=384M
+
+# Soft CPU cap: 100% of one core. The bot is I/O-bound (HTTP polling, XML
+# parsing a few times a day for FSTEC) so this is generous headroom, not a
+# tight budget.
+CPUQuota=100%
+
+# Safety net against a runaway goroutine/thread leak, not a tuning knob to
+# fine-tune under normal operation.
+TasksMax=256
