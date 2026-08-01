@@ -28,13 +28,29 @@ type Store interface {
 	// GroupKey, so a notification can list all of them.
 	UpsertVulnerabilitySource(ctx context.Context, groupKey, source, vulnID, title, url, matchText string, vulnUpdated time.Time) error
 	ListVulnerabilitySources(ctx context.Context, groupKey string) ([]models.Ref, error)
+	// QueueDigest, ListDigestScopes, ListDigestQueue, and
+	// ClearDigestQueueItems manage vulnerabilities matched at
+	// models.TierDigest — see notifyScope and RunDigest.
+	QueueDigest(ctx context.Context, chatID int64, topicID int, groupKey, block, keyword string) error
+	ListDigestScopes(ctx context.Context) ([]models.ScopeKey, error)
+	ListDigestQueue(ctx context.Context, chatID int64, topicID int) ([]models.DigestEntry, error)
+	// ClearDigestQueueItems removes exactly groupKeys from chatID/topicID's
+	// queue — scoped to what a digest send actually included, not a blanket
+	// clear of everything currently queued, so an item queued concurrently
+	// by the poll loop between sendDueDigests' read and this call survives
+	// to be picked up on the next cycle instead of being silently dropped.
+	ClearDigestQueueItems(ctx context.Context, chatID int64, topicID int, groupKeys []string) error
 }
 
-// Notifier delivers a matched vulnerability to a specific chat/topic.
-// related lists every other source (if any) that reports the same
-// underlying vulnerability, known at the time of notifying.
+// Notifier delivers matched vulnerabilities to a specific chat/topic, either
+// one at a time as they're found (Notify, for models.TierInstant matches) or
+// batched (NotifyDigest, for models.TierDigest matches accumulated since the
+// last digest — see Scanner.RunDigest). related lists every other source
+// (if any) that reports the same underlying vulnerability, known at the
+// time of notifying.
 type Notifier interface {
 	Notify(ctx context.Context, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error
+	NotifyDigest(ctx context.Context, chatID int64, topicID int, entries []models.DigestEntry) error
 }
 
 // Scanner periodically polls registered providers and dispatches
@@ -155,8 +171,8 @@ func (s *Scanner) pollProvider(ctx context.Context, p sources.Provider) {
 
 func (s *Scanner) notifyScope(ctx context.Context, scope models.Scope, vulns []models.Vulnerability) {
 	for _, v := range vulns {
-		match, matched := scope.Matches(v)
-		if !matched {
+		match, tier := scope.Matches(v)
+		if tier == models.TierNone {
 			continue
 		}
 
@@ -198,6 +214,26 @@ func (s *Scanner) notifyScope(ctx context.Context, scope models.Scope, vulns []m
 			continue
 		}
 
+		if tier == models.TierDigest {
+			// Held for the scope's next digest instead of an instant
+			// notification — see Scanner.RunDigest. Marked seen right away
+			// (mirroring the PredatesSubscription branch above, not the
+			// instant path below): digest_queue's primary key on
+			// (chat_id, topic_id, group_key) already makes a re-match
+			// before the digest goes out a harmless no-op, so there's no
+			// correctness reason to defer this until actual send, and doing
+			// it now avoids re-attempting QueueDigest on every poll between
+			// now and the next digest cycle.
+			if err := s.store.QueueDigest(ctx, scope.ChatID, scope.TopicID, groupKey, match.Block, match.Keyword); err != nil {
+				s.logger.Error("queuing digest item", "chat_id", scope.ChatID, "topic_id", scope.TopicID, "group_key", groupKey, "error", err)
+				continue // do not mark seen — retry queuing next poll
+			}
+			if err := s.store.MarkSeen(ctx, scope.ChatID, scope.TopicID, groupKey); err != nil {
+				s.logger.Error("marking seen (digest)", "chat_id", scope.ChatID, "topic_id", scope.TopicID, "group_key", groupKey, "error", err)
+			}
+			continue
+		}
+
 		related, err := s.store.ListVulnerabilitySources(ctx, groupKey)
 		if err != nil {
 			s.logger.Error("listing vulnerability sources", "group_key", groupKey, "error", err)
@@ -219,6 +255,73 @@ func (s *Scanner) notifyScope(ctx context.Context, scope models.Scope, vulns []m
 
 		if err := s.store.MarkSeen(ctx, scope.ChatID, scope.TopicID, groupKey); err != nil {
 			s.logger.Error("marking seen", "chat_id", scope.ChatID, "topic_id", scope.TopicID, "group_key", groupKey, "error", err)
+		}
+	}
+}
+
+// RunDigest sends any scope's queued digest items immediately, then again
+// on a fixed interval, until ctx is cancelled — same immediate-then-ticker
+// shape as Run and cmd/bot/main.go's runHousekeeping, so a scope with a
+// backlog from before a restart doesn't wait up to a full interval to see
+// it. A non-positive interval disables digest sending entirely — items
+// still queue (see notifyScope) but are never sent, same disable
+// convention as runHousekeeping.
+func (s *Scanner) RunDigest(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+
+	s.sendDueDigests(ctx)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.sendDueDigests(ctx)
+		}
+	}
+}
+
+// sendDueDigests sends every scope's currently-queued digest in one pass.
+// A scope whose send fails keeps its queue intact for the next tick (no
+// retry-with-backoff within this pass — the next RunDigest tick is the
+// retry) and does not block other scopes' digests from going out.
+func (s *Scanner) sendDueDigests(ctx context.Context) {
+	scopes, err := s.store.ListDigestScopes(ctx)
+	if err != nil {
+		s.logger.Error("listing digest scopes", "error", err)
+		return
+	}
+
+	for _, sc := range scopes {
+		entries, err := s.store.ListDigestQueue(ctx, sc.ChatID, sc.TopicID)
+		if err != nil {
+			s.logger.Error("listing digest queue", "chat_id", sc.ChatID, "topic_id", sc.TopicID, "error", err)
+			continue
+		}
+		if len(entries) == 0 {
+			continue
+		}
+
+		if err := s.notifier.NotifyDigest(ctx, sc.ChatID, sc.TopicID, entries); err != nil {
+			s.logger.Error("sending digest: queue kept intact, will retry next cycle", "chat_id", sc.ChatID, "topic_id", sc.TopicID, "count", len(entries), "error", err)
+			continue
+		}
+
+		// Clear exactly what was just sent, not everything currently
+		// queued for the scope — an item queued by the poll loop after
+		// ListDigestQueue read above (and before this line runs) must
+		// survive to be picked up on the next cycle, not be deleted here
+		// without ever having been included in a sent digest.
+		sentKeys := make([]string, len(entries))
+		for i, e := range entries {
+			sentKeys[i] = e.GroupKey
+		}
+		if err := s.store.ClearDigestQueueItems(ctx, sc.ChatID, sc.TopicID, sentKeys); err != nil {
+			s.logger.Error("clearing digest queue after send", "chat_id", sc.ChatID, "topic_id", sc.TopicID, "error", err)
 		}
 	}
 }

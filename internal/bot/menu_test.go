@@ -15,31 +15,51 @@ import (
 // fakeBlock is one topic's in-memory stand-in for a models.Block row plus
 // its block_keywords.
 type fakeBlock struct {
-	keywords    []string
-	minSeverity models.SeverityLevel
+	keywords          []string
+	minSeverity       models.SeverityLevel
+	instantDisabled   bool
+	digestEnabled     bool
+	digestMinSeverity models.SeverityLevel
+	blacklist         []string
+}
+
+// fakeDigestSetting is one topic's in-memory stand-in for scope_settings'
+// digest_enabled/digest_min_severity columns.
+type fakeDigestSetting struct {
+	enabled bool
+	level   models.SeverityLevel
 }
 
 // fakeStore is a minimal in-memory Store for testing menu rendering without
 // a real SQLite database.
 type fakeStore struct {
-	keywords       map[int]map[string]bool       // topicID -> keyword -> present
-	sources        map[int]map[string]bool       // topicID -> source -> enabled
-	searchResults  []models.LookbackResult       // canned response for SearchVulnerabilities
-	lastRun        map[string]time.Time          // source -> canned response for ProviderLastRun
-	threatProfiles map[int]string                // topicID -> saved description
-	severities     map[int]models.SeverityLevel  // topicID -> default-set threshold
-	blocks         map[int]map[string]*fakeBlock // topicID -> block name -> block
-	blacklist      map[int]map[string]bool       // topicID -> phrase -> present
+	keywords           map[int]map[string]bool       // topicID -> keyword -> present
+	sources            map[int]map[string]bool       // topicID -> source -> enabled
+	searchResults      []models.LookbackResult       // canned response for SearchVulnerabilities
+	searchErr          error                         // canned error for SearchVulnerabilities, if set
+	lastSearchKeywords []string                      // keywords SearchVulnerabilities was last called with
+	lastRun            map[string]time.Time          // source -> canned response for ProviderLastRun
+	threatProfiles     map[int]string                // topicID -> saved description
+	threatProfileErr   error                         // canned error for GetThreatProfile, if set
+	severities         map[int]models.SeverityLevel  // topicID -> default-set instant threshold
+	setSeverityErr     error                         // canned error for SetScopeSeverity, if set
+	instantDisabled    map[int]bool                  // topicID -> default-set instant on/off switch
+	setInstantErr      error                         // canned error for SetScopeInstantDisabled, if set
+	digestSeverities   map[int]fakeDigestSetting     // topicID -> default-set digest threshold
+	blocks             map[int]map[string]*fakeBlock // topicID -> block name -> block
+	blacklist          map[int]map[string]bool       // topicID -> phrase -> present
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		keywords:       make(map[int]map[string]bool),
-		sources:        make(map[int]map[string]bool),
-		threatProfiles: make(map[int]string),
-		severities:     make(map[int]models.SeverityLevel),
-		blocks:         make(map[int]map[string]*fakeBlock),
-		blacklist:      make(map[int]map[string]bool),
+		keywords:         make(map[int]map[string]bool),
+		sources:          make(map[int]map[string]bool),
+		threatProfiles:   make(map[int]string),
+		severities:       make(map[int]models.SeverityLevel),
+		instantDisabled:  make(map[int]bool),
+		digestSeverities: make(map[int]fakeDigestSetting),
+		blocks:           make(map[int]map[string]*fakeBlock),
+		blacklist:        make(map[int]map[string]bool),
 	}
 }
 
@@ -93,7 +113,11 @@ func (f *fakeStore) ListSources(_ context.Context, _ int64, topicID int) ([]stri
 	return out, nil
 }
 
-func (f *fakeStore) SearchVulnerabilities(_ context.Context, _ int64, _ int, _ []string) ([]models.LookbackResult, error) {
+func (f *fakeStore) SearchVulnerabilities(_ context.Context, _ int64, _ int, keywords []string) ([]models.LookbackResult, error) {
+	f.lastSearchKeywords = keywords
+	if f.searchErr != nil {
+		return nil, f.searchErr
+	}
 	return f.searchResults, nil
 }
 
@@ -128,6 +152,9 @@ func (f *fakeStore) ProviderLastRun(_ context.Context, source string) (time.Time
 }
 
 func (f *fakeStore) GetThreatProfile(_ context.Context, _ int64, topicID int) (string, bool, error) {
+	if f.threatProfileErr != nil {
+		return "", false, f.threatProfileErr
+	}
 	desc, ok := f.threatProfiles[topicID]
 	return desc, ok, nil
 }
@@ -148,7 +175,32 @@ func (f *fakeStore) GetScopeSeverity(_ context.Context, _ int64, topicID int) (m
 }
 
 func (f *fakeStore) SetScopeSeverity(_ context.Context, _ int64, topicID int, level models.SeverityLevel) error {
+	if f.setSeverityErr != nil {
+		return f.setSeverityErr
+	}
 	f.severities[topicID] = level
+	return nil
+}
+
+func (f *fakeStore) GetScopeInstantDisabled(_ context.Context, _ int64, topicID int) (bool, error) {
+	return f.instantDisabled[topicID], nil
+}
+
+func (f *fakeStore) SetScopeInstantDisabled(_ context.Context, _ int64, topicID int, disabled bool) error {
+	if f.setInstantErr != nil {
+		return f.setInstantErr
+	}
+	f.instantDisabled[topicID] = disabled
+	return nil
+}
+
+func (f *fakeStore) GetScopeDigestSeverity(_ context.Context, _ int64, topicID int) (bool, models.SeverityLevel, error) {
+	s := f.digestSeverities[topicID]
+	return s.enabled, s.level, nil
+}
+
+func (f *fakeStore) SetScopeDigestSeverity(_ context.Context, _ int64, topicID int, enabled bool, level models.SeverityLevel) error {
+	f.digestSeverities[topicID] = fakeDigestSetting{enabled: enabled, level: level}
 	return nil
 }
 
@@ -171,12 +223,70 @@ func (f *fakeStore) DeleteBlock(_ context.Context, _ int64, topicID int, name st
 	return true, nil
 }
 
+func (f *fakeStore) ClearScope(_ context.Context, _ int64, topicID int) error {
+	delete(f.keywords, topicID)
+	delete(f.sources, topicID)
+	delete(f.severities, topicID)
+	delete(f.instantDisabled, topicID)
+	delete(f.digestSeverities, topicID)
+	delete(f.blocks, topicID)
+	delete(f.blacklist, topicID)
+	return nil
+}
+
 func (f *fakeStore) SetBlockSeverity(_ context.Context, _ int64, topicID int, name string, level models.SeverityLevel) (bool, error) {
 	blk, ok := f.blocks[topicID][name]
 	if !ok {
 		return false, nil
 	}
 	blk.minSeverity = level
+	return true, nil
+}
+
+func (f *fakeStore) SetBlockInstantDisabled(_ context.Context, _ int64, topicID int, name string, disabled bool) (bool, error) {
+	blk, ok := f.blocks[topicID][name]
+	if !ok {
+		return false, nil
+	}
+	blk.instantDisabled = disabled
+	return true, nil
+}
+
+func (f *fakeStore) AddBlockBlacklist(_ context.Context, _ int64, topicID int, name, phrase string) (bool, error) {
+	blk, ok := f.blocks[topicID][name]
+	if !ok {
+		return false, nil
+	}
+	for _, t := range blk.blacklist {
+		if t == phrase {
+			return true, nil
+		}
+	}
+	blk.blacklist = append(blk.blacklist, phrase)
+	return true, nil
+}
+
+func (f *fakeStore) RemoveBlockBlacklist(_ context.Context, _ int64, topicID int, name, phrase string) (bool, error) {
+	blk, ok := f.blocks[topicID][name]
+	if !ok {
+		return false, nil
+	}
+	for i, t := range blk.blacklist {
+		if t == phrase {
+			blk.blacklist = append(blk.blacklist[:i], blk.blacklist[i+1:]...)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeStore) SetBlockDigestSeverity(_ context.Context, _ int64, topicID int, name string, enabled bool, level models.SeverityLevel) (bool, error) {
+	blk, ok := f.blocks[topicID][name]
+	if !ok {
+		return false, nil
+	}
+	blk.digestEnabled = enabled
+	blk.digestMinSeverity = level
 	return true, nil
 }
 
@@ -220,7 +330,17 @@ func (f *fakeStore) ListBlocks(_ context.Context, _ int64, topicID int) ([]model
 		blk := f.blocks[topicID][name]
 		kws := append([]string(nil), blk.keywords...)
 		sort.Strings(kws)
-		out = append(out, models.Block{Name: name, Keywords: kws, MinSeverity: blk.minSeverity})
+		blacklist := append([]string(nil), blk.blacklist...)
+		sort.Strings(blacklist)
+		out = append(out, models.Block{
+			Name:              name,
+			Keywords:          kws,
+			MinSeverity:       blk.minSeverity,
+			InstantDisabled:   blk.instantDisabled,
+			DigestEnabled:     blk.digestEnabled,
+			DigestMinSeverity: blk.digestMinSeverity,
+			Blacklist:         blacklist,
+		})
 	}
 	return out, nil
 }

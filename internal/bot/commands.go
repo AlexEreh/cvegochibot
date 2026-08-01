@@ -20,12 +20,13 @@ type commandDescription struct {
 
 // commandDescriptions lists every user-facing command, in the order shown
 // by /help and registered with Telegram's command menu. Every mutating
-// action (adding/removing a keyword, source, block, blacklist term, or
-// changing the severity threshold) is button-only, via /settings — see
-// menu.go, blocks.go, blacklist.go — so there is no text-command
-// equivalent to list here; a command exists only where it does something
-// /settings doesn't (start/help/status/lookback/threatmodel) or as a
-// read-only view of what /settings also shows.
+// *configuration* action (adding/removing a keyword, source, block,
+// blacklist term, or changing the severity threshold) is button-only, via
+// /settings — see menu.go, blocks.go, blacklist.go — so there is no
+// text-command equivalent to list here. /import is the one deliberate
+// exception (see export.go): a whole-scope backup/restore operation is a
+// different kind of action from day-to-day tweaking, and Telegram document
+// uploads don't fit the inline-button model anyway.
 var commandDescriptions = []commandDescription{
 	{"start", "Начало работы с ботом"},
 	{"help", "Список команд"},
@@ -38,6 +39,8 @@ var commandDescriptions = []commandDescription{
 	{"severity", "Показать текущий порог серьёзности (CVSS/severity) для уведомлений"},
 	{"blocks", "Показать блоки — независимые наборы ключевых слов со своим порогом"},
 	{"blacklist", "Показать чёрный список слов/фраз"},
+	{"export", "Выгрузить настройки этого чата/темы в файл"},
+	{"import", "Импортировать настройки из файла, полученного через /export"},
 }
 
 func (b *Bot) registerHandlers() {
@@ -54,8 +57,10 @@ func (b *Bot) registerHandlers() {
 	g.HandleMessage(b.handleSeverity, b.commandFor("severity"))
 	g.HandleMessage(b.handleListBlocks, b.commandFor("blocks"))
 	g.HandleMessage(b.handleListBlacklist, b.commandFor("blacklist"))
+	g.HandleMessage(b.handleExportSettings, b.commandFor("export"))
+	g.HandleMessage(b.handleImportSettings, b.commandFor("import"))
 	g.HandleMessage(b.handleUnknownCommand, th.AnyCommandToMe(b.username))
-	g.HandleMessage(b.handlePendingText, th.And(th.AnyMessageWithText(), th.Not(th.AnyCommand())))
+	g.HandleMessage(b.handlePendingMessage, th.Not(th.AnyCommand()))
 
 	g.HandleCallbackQuery(b.handleCallbackQuery, th.AnyCallbackQueryWithMessage())
 }
@@ -224,7 +229,8 @@ func helpText() string {
 		"/blacklist — чёрный список слов/фраз\n" +
 		"/status — вся текущая конфигурация\n" +
 		"/lookback — найти все уязвимости по текущим ключевым словам\n" +
-		"/threatmodel — модель нарушителя/угроз и ключевые слова по описанию инфраструктуры\n"
+		"/threatmodel — модель нарушителя/угроз и ключевые слова по описанию инфраструктуры\n" +
+		"/export, /import — выгрузить/загрузить настройки файлом\n"
 }
 
 func (b *Bot) handleListKeywords(ctx *th.Context, m telego.Message) error {
@@ -295,6 +301,18 @@ func (b *Bot) handleStatus(ctx *th.Context, m telego.Message) error {
 		b.reply(ctx, m, "⚠️ Не удалось получить конфигурацию.")
 		return nil
 	}
+	instantDisabled, err := b.store.GetScopeInstantDisabled(ctx, chatID, topicID)
+	if err != nil {
+		b.logger.Error("reading scope instant-disabled", "chat_id", chatID, "error", err)
+		b.reply(ctx, m, "⚠️ Не удалось получить конфигурацию.")
+		return nil
+	}
+	digestEnabled, digestLevel, err := b.store.GetScopeDigestSeverity(ctx, chatID, topicID)
+	if err != nil {
+		b.logger.Error("reading scope digest severity", "chat_id", chatID, "error", err)
+		b.reply(ctx, m, "⚠️ Не удалось получить конфигурацию.")
+		return nil
+	}
 	blocks, err := b.store.ListBlocks(ctx, chatID, topicID)
 	if err != nil {
 		b.logger.Error("listing blocks", "chat_id", chatID, "error", err)
@@ -325,7 +343,7 @@ func (b *Bot) handleStatus(ctx *th.Context, m telego.Message) error {
 	} else {
 		sb.WriteString(escapeJoin(displaySourceNames(enabled)))
 	}
-	fmt.Fprintf(&sb, "\nПорог серьёзности: %s", html.EscapeString(severity.String()))
+	fmt.Fprintf(&sb, "\nПорог серьёзности: %s (дайджест: %s)", html.EscapeString(instantLabel(instantDisabled, severity)), html.EscapeString(digestLabel(digestEnabled, digestLevel)))
 	if len(blocks) == 0 {
 		sb.WriteString("\nБлоки: нет")
 	} else {

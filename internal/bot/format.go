@@ -122,6 +122,67 @@ func otherSources(source string, related []models.Ref) []models.Ref {
 	return out
 }
 
+// digestChunkSize bounds how many entries one digest message shows,
+// mirroring lookbackPageSize's rationale — a scope that accumulated a large
+// backlog before its digest went out renders as a handful of messages
+// instead of one that risks exceeding Telegram's per-message length limit.
+const digestChunkSize = 30
+
+// chunkDigestEntries splits entries into digestChunkSize-sized groups,
+// preserving order. Always returns at least one (possibly empty) chunk, so
+// callers don't need a separate empty-slice case — though in practice
+// NotifyDigest is only ever invoked with a non-empty slice (see
+// Scanner.sendDueDigests, which skips scopes with nothing queued).
+func chunkDigestEntries(entries []models.DigestEntry) [][]models.DigestEntry {
+	if len(entries) == 0 {
+		return [][]models.DigestEntry{entries}
+	}
+	chunks := make([][]models.DigestEntry, 0, (len(entries)+digestChunkSize-1)/digestChunkSize)
+	for start := 0; start < len(entries); start += digestChunkSize {
+		chunks = append(chunks, entries[start:min(start+digestChunkSize, len(entries))])
+	}
+	return chunks
+}
+
+// formatDigest renders one chunk of a scope's digest as an HTML-formatted
+// Telegram message body: a header with the digest's total entry count
+// (across every chunk, not just this one — mirroring /lookback's header,
+// which shows the grand total on every page) and a page indicator when the
+// digest needed more than one message, followed by one compact line per
+// entry in this chunk.
+func formatDigest(chunk []models.DigestEntry, page, totalPages, total int) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "📋 Дайджест уязвимостей: <b>%d</b>", total)
+	if totalPages > 1 {
+		fmt.Fprintf(&sb, " (стр. %d из %d)", page, totalPages)
+	}
+	sb.WriteString("\n\n")
+	for _, e := range chunk {
+		sb.WriteString(digestLine(e))
+	}
+	return sb.String()
+}
+
+// digestLine renders one digest entry: the ID as a link (as in
+// lookbackLine, avoiding a separate URL line), a truncated title, the list
+// of sources reporting it, and — if the match came from a named block
+// rather than the scope's default keyword set — which one, so the digest
+// stays legible when several blocks feed the same scope's digest.
+func digestLine(e models.DigestEntry) string {
+	id := html.EscapeString(e.GroupKey)
+	title := html.EscapeString(truncate(e.Title, 80))
+	sources := html.EscapeString(strings.Join(displaySourceNames(e.Sources), ", "))
+	block := ""
+	if e.Block != "" {
+		block = fmt.Sprintf(" · блок: <code>%s</code>", html.EscapeString(e.Block))
+	}
+
+	if e.URL != "" {
+		return fmt.Sprintf("🔹 <a href=\"%s\">%s</a> — %s [%s]%s\n", html.EscapeString(e.URL), id, title, sources, block)
+	}
+	return fmt.Sprintf("🔹 %s — %s [%s]%s\n", id, title, sources, block)
+}
+
 func truncate(s string, n int) string {
 	r := []rune(strings.TrimSpace(s))
 	if len(r) <= n {

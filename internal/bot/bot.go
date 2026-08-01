@@ -54,19 +54,39 @@ type Store interface {
 	SetThreatProfile(ctx context.Context, chatID int64, topicID int, description string) error
 	DeleteThreatProfile(ctx context.Context, chatID int64, topicID int) (bool, error)
 	// GetScopeSeverity/SetScopeSeverity threshold the scope's default
-	// (unblocked) keyword set — see models.Vulnerability.MeetsThreshold.
+	// (unblocked) keyword set — see models.Vulnerability.Tier.
 	GetScopeSeverity(ctx context.Context, chatID int64, topicID int) (models.SeverityLevel, error)
 	SetScopeSeverity(ctx context.Context, chatID int64, topicID int, level models.SeverityLevel) error
-	// AddBlock, DeleteBlock, SetBlockSeverity, AddBlockKeyword,
-	// RemoveBlockKeyword, and ListBlocks manage models.Block — named,
-	// independently-thresholded keyword groups layered on top of a
-	// scope's default keyword set.
+	// GetScopeInstantDisabled/SetScopeInstantDisabled are the default set's
+	// instant on/off switch — see models.Vulnerability.Tier. disabled=false
+	// (instant on) is its zero-value/never-configured state.
+	GetScopeInstantDisabled(ctx context.Context, chatID int64, topicID int) (bool, error)
+	SetScopeInstantDisabled(ctx context.Context, chatID int64, topicID int, disabled bool) error
+	// GetScopeDigestSeverity/SetScopeDigestSeverity are the default set's
+	// digest threshold — see models.Vulnerability.Tier. enabled=false means
+	// digest is off for the default set (its zero-value/never-configured
+	// state); level is only meaningful when enabled is true.
+	GetScopeDigestSeverity(ctx context.Context, chatID int64, topicID int) (enabled bool, level models.SeverityLevel, err error)
+	SetScopeDigestSeverity(ctx context.Context, chatID int64, topicID int, enabled bool, level models.SeverityLevel) error
+	// AddBlock, DeleteBlock, SetBlockSeverity, SetBlockInstantDisabled,
+	// SetBlockDigestSeverity, AddBlockKeyword, RemoveBlockKeyword,
+	// AddBlockBlacklist, RemoveBlockBlacklist, and ListBlocks manage
+	// models.Block — named, independently-thresholded keyword groups
+	// layered on top of a scope's default keyword set.
 	AddBlock(ctx context.Context, chatID int64, topicID int, name string) error
 	DeleteBlock(ctx context.Context, chatID int64, topicID int, name string) (bool, error)
 	SetBlockSeverity(ctx context.Context, chatID int64, topicID int, name string, level models.SeverityLevel) (bool, error)
+	SetBlockInstantDisabled(ctx context.Context, chatID int64, topicID int, name string, disabled bool) (bool, error)
+	SetBlockDigestSeverity(ctx context.Context, chatID int64, topicID int, name string, enabled bool, level models.SeverityLevel) (bool, error)
 	AddBlockKeyword(ctx context.Context, chatID int64, topicID int, name, keyword string) (bool, error)
 	RemoveBlockKeyword(ctx context.Context, chatID int64, topicID int, name, keyword string) (bool, error)
+	AddBlockBlacklist(ctx context.Context, chatID int64, topicID int, name, phrase string) (bool, error)
+	RemoveBlockBlacklist(ctx context.Context, chatID int64, topicID int, name, phrase string) (bool, error)
 	ListBlocks(ctx context.Context, chatID int64, topicID int) ([]models.Block, error)
+	// ClearScope wipes every keyword/source/block/blacklist/severity
+	// setting for a scope — used by /import to reset before applying an
+	// imported configuration (see models.ScopeExport).
+	ClearScope(ctx context.Context, chatID int64, topicID int) error
 }
 
 // Bot wires together the Telegram connection, command handlers, and the
@@ -196,4 +216,25 @@ func (b *Bot) Notify(ctx context.Context, chatID int64, topicID int, match model
 	}
 	_, err := b.tg.SendMessage(ctx, msg)
 	return err
+}
+
+// NotifyDigest implements scanner.Notifier's digest half: it delivers a
+// batch of vulnerabilities accumulated for a scope's digest (see
+// Scanner.RunDigest) as one or more messages — chunked (see formatDigest)
+// since a broad digest keyword/block could accumulate more entries than a
+// single Telegram message allows.
+func (b *Bot) NotifyDigest(ctx context.Context, chatID int64, topicID int, entries []models.DigestEntry) error {
+	chunks := chunkDigestEntries(entries)
+	for i, chunk := range chunks {
+		msg := tu.Message(tu.ID(chatID), formatDigest(chunk, i+1, len(chunks), len(entries))).
+			WithParseMode(telego.ModeHTML).
+			WithLinkPreviewOptions(&telego.LinkPreviewOptions{IsDisabled: true})
+		if topicID != 0 {
+			msg = msg.WithMessageThreadID(topicID)
+		}
+		if _, err := b.tg.SendMessage(ctx, msg); err != nil {
+			return fmt.Errorf("bot: sending digest chunk %d/%d: %w", i+1, len(chunks), err)
+		}
+	}
+	return nil
 }

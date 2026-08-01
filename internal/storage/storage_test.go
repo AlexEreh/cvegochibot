@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -326,6 +327,9 @@ func TestListScopesPopulatesSeverityAndBlocks(t *testing.T) {
 	if err := store.SetScopeSeverity(ctx, 1, 0, models.SeverityHigh); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.SetScopeDigestSeverity(ctx, 1, 0, true, models.SeverityLow); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.AddBlock(ctx, 1, 0, "b1"); err != nil {
 		t.Fatal(err)
 	}
@@ -333,6 +337,15 @@ func TestListScopesPopulatesSeverityAndBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.SetBlockSeverity(ctx, 1, 0, "b1", models.SeverityCritical); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetBlockInstantDisabled(ctx, 1, 0, "b1", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetBlockDigestSeverity(ctx, 1, 0, "b1", true, models.SeverityMedium); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddBlockBlacklist(ctx, 1, 0, "b1", "block phrase"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.AddBlacklist(ctx, 1, 0, "test build"); err != nil {
@@ -350,6 +363,12 @@ func TestListScopesPopulatesSeverityAndBlocks(t *testing.T) {
 	if scope.MinSeverity != models.SeverityHigh {
 		t.Errorf("scope.MinSeverity = %v, want SeverityHigh", scope.MinSeverity)
 	}
+	if scope.InstantDisabled {
+		t.Error("scope.InstantDisabled = true, want false (never touched for this scope)")
+	}
+	if !scope.DigestEnabled || scope.DigestMinSeverity != models.SeverityLow {
+		t.Errorf("scope digest = (%v, %v), want (true, SeverityLow)", scope.DigestEnabled, scope.DigestMinSeverity)
+	}
 	if !slices.Equal(scope.Blacklist, []string{"test build"}) {
 		t.Errorf("scope.Blacklist = %v, want [test build]", scope.Blacklist)
 	}
@@ -358,6 +377,15 @@ func TestListScopesPopulatesSeverityAndBlocks(t *testing.T) {
 	}
 	if scope.Blocks[0].MinSeverity != models.SeverityCritical {
 		t.Errorf("block.MinSeverity = %v, want SeverityCritical", scope.Blocks[0].MinSeverity)
+	}
+	if !scope.Blocks[0].InstantDisabled {
+		t.Error("block.InstantDisabled = false, want true")
+	}
+	if !scope.Blocks[0].DigestEnabled || scope.Blocks[0].DigestMinSeverity != models.SeverityMedium {
+		t.Errorf("block digest = (%v, %v), want (true, SeverityMedium)", scope.Blocks[0].DigestEnabled, scope.Blocks[0].DigestMinSeverity)
+	}
+	if !slices.Equal(scope.Blocks[0].Blacklist, []string{"block phrase"}) {
+		t.Errorf("block.Blacklist = %v, want [block phrase]", scope.Blocks[0].Blacklist)
 	}
 }
 
@@ -394,6 +422,451 @@ func TestScopeSeverityDefaultsToAny(t *testing.T) {
 	}
 	if level != models.SeverityCritical {
 		t.Errorf("GetScopeSeverity() after re-Set = %v, want SeverityCritical", level)
+	}
+}
+
+func TestScopeDigestSeverityDefaultsToDisabled(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	enabled, level, err := store.GetScopeDigestSeverity(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enabled {
+		t.Error("GetScopeDigestSeverity() on an unset scope: enabled = true, want false")
+	}
+	if level != models.SeverityAny {
+		t.Errorf("GetScopeDigestSeverity() on an unset scope: level = %v, want SeverityAny", level)
+	}
+
+	if err := store.SetScopeDigestSeverity(ctx, 1, 0, true, models.SeverityLow); err != nil {
+		t.Fatal(err)
+	}
+	enabled, level, err = store.GetScopeDigestSeverity(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !enabled || level != models.SeverityLow {
+		t.Errorf("GetScopeDigestSeverity() after Set = (%v, %v), want (true, SeverityLow)", enabled, level)
+	}
+
+	// Setting digest severity does not disturb the instant threshold, and
+	// vice versa — they're independent columns on the same row.
+	if err := store.SetScopeSeverity(ctx, 1, 0, models.SeverityHigh); err != nil {
+		t.Fatal(err)
+	}
+	enabled, level, err = store.GetScopeDigestSeverity(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !enabled || level != models.SeverityLow {
+		t.Errorf("GetScopeDigestSeverity() after unrelated SetScopeSeverity = (%v, %v), want unchanged (true, SeverityLow)", enabled, level)
+	}
+	instant, err := store.GetScopeSeverity(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instant != models.SeverityHigh {
+		t.Errorf("GetScopeSeverity() = %v, want SeverityHigh", instant)
+	}
+
+	// Explicitly disabling again is a normal update, not an error.
+	if err := store.SetScopeDigestSeverity(ctx, 1, 0, false, models.SeverityCritical); err != nil {
+		t.Fatal(err)
+	}
+	enabled, _, err = store.GetScopeDigestSeverity(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enabled {
+		t.Error("GetScopeDigestSeverity() after disabling: enabled = true, want false")
+	}
+}
+
+func TestScopeInstantDisabledDefaultsToFalse(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	disabled, err := store.GetScopeInstantDisabled(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabled {
+		t.Error("GetScopeInstantDisabled() on an unset scope = true, want false (instant on by default)")
+	}
+
+	if err := store.SetScopeInstantDisabled(ctx, 1, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	disabled, err = store.GetScopeInstantDisabled(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !disabled {
+		t.Error("GetScopeInstantDisabled() after Set(true) = false, want true")
+	}
+
+	// Setting instant-disabled does not disturb the severity threshold,
+	// and vice versa — independent columns on the same row.
+	if err := store.SetScopeSeverity(ctx, 1, 0, models.SeverityHigh); err != nil {
+		t.Fatal(err)
+	}
+	disabled, err = store.GetScopeInstantDisabled(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !disabled {
+		t.Error("GetScopeInstantDisabled() after unrelated SetScopeSeverity = false, want unchanged true")
+	}
+
+	if err := store.SetScopeInstantDisabled(ctx, 1, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	disabled, err = store.GetScopeInstantDisabled(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabled {
+		t.Error("GetScopeInstantDisabled() after re-enabling: disabled = true, want false")
+	}
+}
+
+func TestBlockInstantDisabledCRUD(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	_ = store.AddBlock(ctx, 1, 0, "digest-only")
+
+	blocks, err := store.ListBlocks(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocks[0].InstantDisabled {
+		t.Error("a freshly created block should have instant enabled by default")
+	}
+
+	ok, err := store.SetBlockInstantDisabled(ctx, 1, 0, "digest-only", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Error("SetBlockInstantDisabled() = false, want true for an existing block")
+	}
+	blocks, err = store.ListBlocks(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !blocks[0].InstantDisabled {
+		t.Error("block InstantDisabled after Set(true) = false, want true")
+	}
+
+	ok, err = store.SetBlockInstantDisabled(ctx, 1, 0, "does-not-exist", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Error("SetBlockInstantDisabled() = true for a nonexistent block, want false")
+	}
+}
+
+func TestBlockBlacklistCRUD(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	_ = store.AddBlock(ctx, 1, 0, "b1")
+	_ = store.AddBlock(ctx, 1, 0, "b2")
+
+	blocks, err := store.ListBlocks(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(blocks[0].Blacklist) != 0 {
+		t.Fatalf("a freshly created block should have an empty blacklist, got %v", blocks[0].Blacklist)
+	}
+
+	ok, err := store.AddBlockBlacklist(ctx, 1, 0, "b1", "test build")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Error("AddBlockBlacklist() = false, want true for an existing block")
+	}
+	// Duplicate add is a harmless no-op, not an error or a duplicate entry.
+	if _, err := store.AddBlockBlacklist(ctx, 1, 0, "b1", "test build"); err != nil {
+		t.Fatalf("AddBlockBlacklist() duplicate error = %v", err)
+	}
+
+	ok, err = store.AddBlockBlacklist(ctx, 1, 0, "does-not-exist", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Error("AddBlockBlacklist() = true for a nonexistent block, want false")
+	}
+
+	blocks, err = store.ListBlocks(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]models.Block, len(blocks))
+	for _, blk := range blocks {
+		byName[blk.Name] = blk
+	}
+	if !slices.Equal(byName["b1"].Blacklist, []string{"test build"}) {
+		t.Errorf("b1.Blacklist = %v, want [test build]", byName["b1"].Blacklist)
+	}
+	if len(byName["b2"].Blacklist) != 0 {
+		t.Errorf("b2.Blacklist = %v, want empty — a term added to b1 must not leak into b2", byName["b2"].Blacklist)
+	}
+
+	removed, err := store.RemoveBlockBlacklist(ctx, 1, 0, "b1", "test build")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !removed {
+		t.Error("RemoveBlockBlacklist() = false, want true for a present term")
+	}
+	removed, err = store.RemoveBlockBlacklist(ctx, 1, 0, "b1", "test build")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed {
+		t.Error("RemoveBlockBlacklist() = true for an already-removed term, want false")
+	}
+
+	blocks, err = store.ListBlocks(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blk := range blocks {
+		if blk.Name == "b1" && len(blk.Blacklist) != 0 {
+			t.Errorf("b1.Blacklist after removal = %v, want empty", blk.Blacklist)
+		}
+	}
+}
+
+func TestDeleteBlockCascadesBlacklist(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	_ = store.AddBlock(ctx, 1, 0, "b1")
+	if _, err := store.AddBlockBlacklist(ctx, 1, 0, "b1", "test build"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.DeleteBlock(ctx, 1, 0, "b1"); err != nil {
+		t.Fatal(err)
+	}
+
+	blacklists, err := store.blockBlacklists(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(blacklists) != 0 {
+		t.Errorf("block_blacklist rows survived block deletion: %v, want cascaded away", blacklists)
+	}
+}
+
+func TestBlockDigestSeverityCRUD(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	_ = store.AddBlock(ctx, 1, 0, "critical-only")
+
+	blocks, err := store.ListBlocks(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocks[0].DigestEnabled {
+		t.Error("a freshly created block should have digest disabled by default")
+	}
+
+	ok, err := store.SetBlockDigestSeverity(ctx, 1, 0, "critical-only", true, models.SeverityMedium)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Error("SetBlockDigestSeverity() = false, want true for an existing block")
+	}
+	blocks, err = store.ListBlocks(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !blocks[0].DigestEnabled || blocks[0].DigestMinSeverity != models.SeverityMedium {
+		t.Errorf("block digest settings = (%v, %v), want (true, SeverityMedium)", blocks[0].DigestEnabled, blocks[0].DigestMinSeverity)
+	}
+
+	ok, err = store.SetBlockDigestSeverity(ctx, 1, 0, "does-not-exist", true, models.SeverityLow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Error("SetBlockDigestSeverity() = true for a nonexistent block, want false")
+	}
+}
+
+func TestDigestQueueLifecycle(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx issue", "https://example.com/1", "nginx issue", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0002", "nvd", "CVE-2024-0002", "postgresql issue", "https://example.com/2", "postgresql issue", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	scopes, err := store.ListDigestScopes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scopes) != 0 {
+		t.Fatalf("ListDigestScopes() before queuing anything = %v, want empty", scopes)
+	}
+
+	if err := store.QueueDigest(ctx, 1, 0, "CVE-2024-0001", "critical-only", "nginx"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.QueueDigest(ctx, 1, 0, "CVE-2024-0002", "", "postgresql"); err != nil {
+		t.Fatal(err)
+	}
+	// Re-queuing the same (scope, group_key) is a harmless no-op, not an
+	// error or a duplicate row — a re-matched vuln before its digest went
+	// out shouldn't appear twice.
+	if err := store.QueueDigest(ctx, 1, 0, "CVE-2024-0001", "critical-only", "nginx"); err != nil {
+		t.Fatal(err)
+	}
+
+	scopes, err = store.ListDigestScopes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scopes) != 1 || scopes[0].ChatID != 1 || scopes[0].TopicID != 0 {
+		t.Fatalf("ListDigestScopes() = %+v, want exactly [{1 0}]", scopes)
+	}
+
+	entries, err := store.ListDigestQueue(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("ListDigestQueue() returned %d entries, want 2", len(entries))
+	}
+	byKey := make(map[string]models.DigestEntry, len(entries))
+	for _, e := range entries {
+		byKey[e.GroupKey] = e
+	}
+	nginx, ok := byKey["CVE-2024-0001"]
+	if !ok {
+		t.Fatal("missing CVE-2024-0001 in digest queue")
+	}
+	if nginx.Block != "critical-only" || nginx.Keyword != "nginx" || nginx.Title != "nginx issue" || nginx.URL != "https://example.com/1" {
+		t.Errorf("CVE-2024-0001 entry = %+v, unexpected fields", nginx)
+	}
+	if !slices.Equal(nginx.Sources, []string{"nvd"}) {
+		t.Errorf("CVE-2024-0001 sources = %v, want [nvd]", nginx.Sources)
+	}
+	pg, ok := byKey["CVE-2024-0002"]
+	if !ok {
+		t.Fatal("missing CVE-2024-0002 in digest queue")
+	}
+	if pg.Block != "" || pg.Keyword != "postgresql" {
+		t.Errorf("CVE-2024-0002 entry = %+v, want default-set match (Block empty)", pg)
+	}
+
+	// A different scope sees nothing queued for it.
+	otherScope, err := store.ListDigestQueue(ctx, 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(otherScope) != 0 {
+		t.Errorf("ListDigestQueue() for an unrelated scope = %v, want empty", otherScope)
+	}
+
+	if err := store.ClearDigestQueueItems(ctx, 1, 0, []string{"CVE-2024-0001", "CVE-2024-0002"}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = store.ListDigestQueue(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("ListDigestQueue() after ClearDigestQueueItems() = %v, want empty", entries)
+	}
+	scopes, err = store.ListDigestScopes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scopes) != 0 {
+		t.Errorf("ListDigestScopes() after clearing the only scope = %v, want empty", scopes)
+	}
+}
+
+// TestClearDigestQueueItemsIsScopedNotBlanket is the core correctness
+// property ClearDigestQueueItems exists for: it must remove exactly the
+// group keys it's given, leaving anything else queued for that same scope
+// untouched — the fix for a real TOCTOU data-loss bug where a blanket
+// "clear everything for this scope" could delete an item that was queued
+// concurrently (by the scanner's independent poll-loop goroutine) after a
+// digest send had already read the queue but before it cleared it, without
+// that item ever having been part of the digest that was actually sent.
+func TestClearDigestQueueItemsIsScopedNotBlanket(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx issue", "https://example.com/1", "nginx issue", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0002", "nvd", "CVE-2024-0002", "postgresql issue", "https://example.com/2", "postgresql issue", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.QueueDigest(ctx, 1, 0, "CVE-2024-0001", "", "nginx"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.QueueDigest(ctx, 1, 0, "CVE-2024-0002", "", "postgresql"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only clear CVE-2024-0001 — standing in for "this is what was actually
+	// included in the digest that was just sent".
+	if err := store.ClearDigestQueueItems(ctx, 1, 0, []string{"CVE-2024-0001"}); err != nil {
+		t.Fatal(err)
+	}
+
+	scopes, err := store.ListDigestScopes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scopes) != 1 {
+		t.Errorf("ListDigestScopes() = %v, want the scope to still appear (CVE-2024-0002 is still queued)", scopes)
+	}
+
+	entries, err := store.ListDigestQueue(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].GroupKey != "CVE-2024-0002" {
+		t.Errorf("ListDigestQueue() after partial clear = %+v, want only CVE-2024-0002 to remain", entries)
+	}
+}
+
+func TestClearDigestQueueItemsEmptyIsNoOp(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0001", "nvd", "CVE-2024-0001", "nginx issue", "https://example.com/1", "nginx issue", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.QueueDigest(ctx, 1, 0, "CVE-2024-0001", "", "nginx"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.ClearDigestQueueItems(ctx, 1, 0, nil); err != nil {
+		t.Fatalf("ClearDigestQueueItems(nil) error = %v, want a no-op, not an error", err)
+	}
+
+	entries, err := store.ListDigestQueue(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("ListDigestQueue() after ClearDigestQueueItems(nil) = %v, want the item untouched", entries)
 	}
 }
 
@@ -529,6 +1002,110 @@ func TestDeleteBlockCascadesKeywords(t *testing.T) {
 	}
 	if count != 0 {
 		t.Errorf("block_keywords rows after DeleteBlock() = %d, want 0 (should cascade)", count)
+	}
+}
+
+func TestClearScope(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	// Populate every kind of setting a scope can have, for chat 1 and,
+	// separately, chat 2 — chat 2 is the control: ClearScope(1, 0) must not
+	// touch it.
+	for _, chatID := range []int64{1, 2} {
+		if err := store.AddKeyword(ctx, chatID, 0, "nginx"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AddSource(ctx, chatID, 0, "nvd"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetScopeSeverity(ctx, chatID, 0, models.SeverityHigh); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetScopeDigestSeverity(ctx, chatID, 0, true, models.SeverityLow); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetScopeInstantDisabled(ctx, chatID, 0, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AddBlock(ctx, chatID, 0, "critical-only"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AddBlockKeyword(ctx, chatID, 0, "critical-only", "postgresql"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.SetBlockInstantDisabled(ctx, chatID, 0, "critical-only", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AddBlacklist(ctx, chatID, 0, "test build"); err != nil {
+			t.Fatal(err)
+		}
+		groupKey := fmt.Sprintf("CVE-2024-000%d", chatID)
+		if err := store.UpsertVulnerabilitySource(ctx, groupKey, "nvd", groupKey, "nginx issue", "https://example.com", "nginx issue", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.QueueDigest(ctx, chatID, 0, groupKey, "critical-only", "nginx"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := store.ClearScope(ctx, 1, 0); err != nil {
+		t.Fatalf("ClearScope() error = %v", err)
+	}
+
+	// Chat 1 is fully reset.
+	if kws, err := store.ListKeywords(ctx, 1, 0); err != nil || len(kws) != 0 {
+		t.Errorf("chat 1 keywords after ClearScope() = %v (err=%v), want empty", kws, err)
+	}
+	if srcs, err := store.ListSources(ctx, 1, 0); err != nil || len(srcs) != 0 {
+		t.Errorf("chat 1 sources after ClearScope() = %v (err=%v), want empty", srcs, err)
+	}
+	if level, err := store.GetScopeSeverity(ctx, 1, 0); err != nil || level != models.SeverityAny {
+		t.Errorf("chat 1 severity after ClearScope() = %v (err=%v), want SeverityAny (reset)", level, err)
+	}
+	if enabled, _, err := store.GetScopeDigestSeverity(ctx, 1, 0); err != nil || enabled {
+		t.Errorf("chat 1 digest severity after ClearScope(): enabled=%v (err=%v), want false (reset)", enabled, err)
+	}
+	if disabled, err := store.GetScopeInstantDisabled(ctx, 1, 0); err != nil || disabled {
+		t.Errorf("chat 1 instant-disabled after ClearScope() = %v (err=%v), want false (reset)", disabled, err)
+	}
+	if blocks, err := store.ListBlocks(ctx, 1, 0); err != nil || len(blocks) != 0 {
+		t.Errorf("chat 1 blocks after ClearScope() = %v (err=%v), want empty", blocks, err)
+	}
+	if bl, err := store.ListBlacklist(ctx, 1, 0); err != nil || len(bl) != 0 {
+		t.Errorf("chat 1 blacklist after ClearScope() = %v (err=%v), want empty", bl, err)
+	}
+	if entries, err := store.ListDigestQueue(ctx, 1, 0); err != nil || len(entries) != 0 {
+		t.Errorf("chat 1 digest queue after ClearScope() = %v (err=%v), want empty — a pending digest item must not survive a full scope reset", entries, err)
+	}
+	var orphanedKeywords int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM block_keywords`).Scan(&orphanedKeywords); err != nil {
+		t.Fatal(err)
+	}
+	if orphanedKeywords != 1 { // chat 2's "postgresql" should be the only one left
+		t.Errorf("block_keywords rows after ClearScope(1) = %d, want 1 (only chat 2's, cascaded correctly for chat 1)", orphanedKeywords)
+	}
+
+	// Chat 2 is untouched.
+	if kws, err := store.ListKeywords(ctx, 2, 0); err != nil || len(kws) != 1 {
+		t.Errorf("chat 2 keywords after clearing chat 1 = %v (err=%v), want unaffected", kws, err)
+	}
+	if srcs, err := store.ListSources(ctx, 2, 0); err != nil || len(srcs) != 1 {
+		t.Errorf("chat 2 sources after clearing chat 1 = %v (err=%v), want unaffected", srcs, err)
+	}
+	if level, err := store.GetScopeSeverity(ctx, 2, 0); err != nil || level != models.SeverityHigh {
+		t.Errorf("chat 2 severity after clearing chat 1 = %v (err=%v), want unaffected (SeverityHigh)", level, err)
+	}
+	if disabled, err := store.GetScopeInstantDisabled(ctx, 2, 0); err != nil || !disabled {
+		t.Errorf("chat 2 instant-disabled after clearing chat 1 = %v (err=%v), want unaffected (true)", disabled, err)
+	}
+	if blocks, err := store.ListBlocks(ctx, 2, 0); err != nil || len(blocks) != 1 {
+		t.Errorf("chat 2 blocks after clearing chat 1 = %v (err=%v), want unaffected", blocks, err)
+	} else if !blocks[0].InstantDisabled {
+		t.Errorf("chat 2 block instant-disabled after clearing chat 1 = %v, want unaffected (true)", blocks[0].InstantDisabled)
+	}
+	if bl, err := store.ListBlacklist(ctx, 2, 0); err != nil || len(bl) != 1 {
+		t.Errorf("chat 2 blacklist after clearing chat 1 = %v (err=%v), want unaffected", bl, err)
 	}
 }
 
@@ -710,8 +1287,18 @@ func TestPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := store.UpsertVulnerabilitySource(ctx, "CVE-2024-0003", "nvd", "CVE-2024-0003", "queued", "https://example.com/3", "CVE-2024-0003\nqueued", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.QueueDigest(ctx, 1, 0, "CVE-2024-0003", "", "queued"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE digest_queue SET queued_at = ? WHERE group_key = ?`, old, "CVE-2024-0003"); err != nil {
+		t.Fatal(err)
+	}
+
 	cutoff := time.Now().Add(-180 * 24 * time.Hour)
-	seenRemoved, sourcesRemoved, err := store.Prune(ctx, cutoff)
+	seenRemoved, sourcesRemoved, digestRemoved, err := store.Prune(ctx, cutoff)
 	if err != nil {
 		t.Fatalf("Prune() error = %v", err)
 	}
@@ -720,6 +1307,15 @@ func TestPrune(t *testing.T) {
 	}
 	if sourcesRemoved != 1 {
 		t.Errorf("sourcesRemoved = %d, want 1", sourcesRemoved)
+	}
+	if digestRemoved != 1 {
+		t.Errorf("digestRemoved = %d, want 1", digestRemoved)
+	}
+
+	if entries, err := store.ListDigestQueue(ctx, 1, 0); err != nil {
+		t.Fatal(err)
+	} else if len(entries) != 0 {
+		t.Errorf("stale digest_queue row should have been pruned, got %v", entries)
 	}
 
 	if seen, err := store.IsSeen(ctx, 1, 0, "CVE-2024-0001"); err != nil {
@@ -752,7 +1348,7 @@ func TestVacuum(t *testing.T) {
 	if err := store.MarkSeen(ctx, 1, 0, "CVE-2024-0001"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.Prune(ctx, time.Now().Add(time.Second)); err != nil {
+	if _, _, _, err := store.Prune(ctx, time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Vacuum(ctx); err != nil {
@@ -829,6 +1425,119 @@ func TestOpenMigratesPreExistingDatabase(t *testing.T) {
 	}
 }
 
+// TestOpenMigratesDigestColumnsDisabledByDefault guards the specific
+// upgrade-safety property the digest feature depends on: a scope_settings
+// or blocks row that existed before digest_enabled/digest_min_severity did
+// must come back with digest disabled after migration, not silently start
+// holding back everything below its instant threshold for a digest nobody
+// configured. See models.Vulnerability.Tier's doc comment for why this
+// matters enough to test the actual ALTER TABLE path, not just the Go
+// zero-value default.
+func TestOpenMigratesDigestColumnsDisabledByDefault(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-digest.db")
+
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("opening legacy db: %v", err)
+	}
+	if _, err := legacy.ExecContext(ctx, `
+		CREATE TABLE scope_settings (
+			chat_id      INTEGER NOT NULL,
+			topic_id     INTEGER NOT NULL DEFAULT 0,
+			min_severity INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (chat_id, topic_id)
+		);
+		CREATE TABLE blocks (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			chat_id      INTEGER NOT NULL,
+			topic_id     INTEGER NOT NULL DEFAULT 0,
+			name         TEXT NOT NULL COLLATE NOCASE,
+			min_severity INTEGER NOT NULL DEFAULT 0,
+			created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE (chat_id, topic_id, name)
+		);
+	`); err != nil {
+		t.Fatalf("creating legacy tables: %v", err)
+	}
+	if _, err := legacy.ExecContext(ctx,
+		`INSERT INTO scope_settings (chat_id, topic_id, min_severity) VALUES (1, 0, ?)`, int(models.SeverityHigh),
+	); err != nil {
+		t.Fatalf("seeding legacy scope_settings row: %v", err)
+	}
+	if _, err := legacy.ExecContext(ctx,
+		`INSERT INTO blocks (chat_id, topic_id, name, min_severity) VALUES (1, 0, 'critical-only', ?)`, int(models.SeverityCritical),
+	); err != nil {
+		t.Fatalf("seeding legacy blocks row: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("closing legacy db: %v", err)
+	}
+
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open() on a pre-digest database error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	for _, tbl := range []string{"scope_settings", "blocks"} {
+		for _, col := range []string{"digest_enabled", "digest_min_severity", "instant_disabled"} {
+			has, err := hasColumn(ctx, store.db, tbl, col)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !has {
+				t.Errorf("expected %s.%s to exist after Open()", tbl, col)
+			}
+		}
+	}
+
+	// Pre-existing instant thresholds survived...
+	instant, err := store.GetScopeSeverity(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instant != models.SeverityHigh {
+		t.Errorf("GetScopeSeverity() after migration = %v, want the pre-existing SeverityHigh", instant)
+	}
+
+	// ...and digest is off, not silently enabled at SeverityAny (which
+	// would catch everything the pre-existing threshold used to drop).
+	enabled, _, err := store.GetScopeDigestSeverity(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enabled {
+		t.Error("GetScopeDigestSeverity() after migrating a pre-digest scope_settings row: enabled = true, want false")
+	}
+
+	blocks, err := store.ListBlocks(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(blocks) != 1 || blocks[0].MinSeverity != models.SeverityCritical {
+		t.Fatalf("ListBlocks() after migration = %+v, want the pre-existing critical-only block with SeverityCritical", blocks)
+	}
+	if blocks[0].DigestEnabled {
+		t.Error("migrated block: DigestEnabled = true, want false")
+	}
+
+	// ...and instant notifications stay ON for a pre-existing scope/block —
+	// the whole point of naming the field *Disabled rather than *Enabled
+	// (see models.Vulnerability.Tier's doc comment): a migrated row's
+	// instant_disabled column defaults to 0/false, meaning "not disabled."
+	instantDisabled, err := store.GetScopeInstantDisabled(ctx, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instantDisabled {
+		t.Error("GetScopeInstantDisabled() after migrating a pre-instant-toggle scope_settings row = true, want false (instant stays on)")
+	}
+	if blocks[0].InstantDisabled {
+		t.Error("migrated block: InstantDisabled = true, want false (instant stays on)")
+	}
+}
+
 func TestSearchVulnerabilities(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
@@ -869,6 +1578,17 @@ func TestSearchVulnerabilities(t *testing.T) {
 	}
 	if !slices.Equal(first.Sources, []string{"fstec", "nvd"}) {
 		t.Errorf("CVE-2024-0001 sources = %v, want [fstec nvd]", first.Sources)
+	}
+	// Description is the representative source's match_text — the query
+	// orders rows by (group_key, source), so "fstec" (alphabetically
+	// before "nvd") is the one whose row builds the group here, same as
+	// Title/URL. Same convention, and what feeds attack-chain candidate
+	// gathering (see internal/bot/threatmodel.go's chainCandidates).
+	if first.Description != "BDU:2024-00099\nуязвимость nginx" {
+		t.Errorf("CVE-2024-0001 Description = %q, want the representative source's match_text", first.Description)
+	}
+	if first.Title != "уязвимость nginx" {
+		t.Errorf("CVE-2024-0001 Title = %q, want the same representative source's title as Description came from", first.Title)
 	}
 
 	if _, ok := byKey["CVE-2024-0002"]; !ok {

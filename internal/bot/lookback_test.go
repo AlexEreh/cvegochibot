@@ -27,6 +27,91 @@ func TestLookbackPageViewNoKeywords(t *testing.T) {
 	}
 }
 
+// TestLookbackPageViewIncludesBlockOnlyScope guards against a real bug:
+// lookbackPageView used to only search the scope's default keyword set, so
+// a scope whose keywords live entirely in a block (no default keywords at
+// all) incorrectly reported "not configured" even though it has active
+// matching keywords.
+func TestLookbackPageViewIncludesBlockOnlyScope(t *testing.T) {
+	b, store := testBot(t)
+	ctx := context.Background()
+	_ = store.AddBlock(ctx, 1, 0, "critical-only")
+	_, _ = store.AddBlockKeyword(ctx, 1, 0, "critical-only", "nginx")
+	store.searchResults = makeLookbackResults(1)
+
+	text, _, err := b.lookbackPageView(ctx, 1, 0, 0)
+	if err != nil {
+		t.Fatalf("lookbackPageView() error = %v", err)
+	}
+	if strings.Contains(text, "не настроены") {
+		t.Errorf("text = %q, a block-only scope should not report keywords as unconfigured", text)
+	}
+	if !contains(store.lastSearchKeywords, "nginx") {
+		t.Errorf("SearchVulnerabilities was called with %v, want it to include the block's keyword \"nginx\"", store.lastSearchKeywords)
+	}
+}
+
+// TestLookbackPageViewCombinesDefaultAndBlockKeywords guards against the
+// other half of the same bug: a scope with both default and block keywords
+// must search by the union of both, not just the default set.
+func TestLookbackPageViewCombinesDefaultAndBlockKeywords(t *testing.T) {
+	b, store := testBot(t)
+	ctx := context.Background()
+	_ = store.AddKeyword(ctx, 1, 0, "postgresql")
+	_ = store.AddBlock(ctx, 1, 0, "critical-only")
+	_, _ = store.AddBlockKeyword(ctx, 1, 0, "critical-only", "nginx")
+	store.searchResults = makeLookbackResults(1)
+
+	if _, _, err := b.lookbackPageView(ctx, 1, 0, 0); err != nil {
+		t.Fatalf("lookbackPageView() error = %v", err)
+	}
+	if !contains(store.lastSearchKeywords, "postgresql") || !contains(store.lastSearchKeywords, "nginx") {
+		t.Errorf("SearchVulnerabilities was called with %v, want both the default keyword and the block's keyword", store.lastSearchKeywords)
+	}
+}
+
+func TestScopeSearchKeywordsCombinesDefaultAndBlocks(t *testing.T) {
+	b, store := testBot(t)
+	ctx := context.Background()
+	_ = store.AddKeyword(ctx, 1, 0, "postgresql")
+	_ = store.AddBlock(ctx, 1, 0, "critical-only")
+	_, _ = store.AddBlockKeyword(ctx, 1, 0, "critical-only", "nginx")
+	_, _ = store.AddBlockKeyword(ctx, 1, 0, "critical-only", "iptables")
+
+	got, err := b.scopeSearchKeywords(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("scopeSearchKeywords() error = %v", err)
+	}
+	for _, want := range []string{"postgresql", "nginx", "iptables"} {
+		if !contains(got, want) {
+			t.Errorf("scopeSearchKeywords() = %v, missing %q", got, want)
+		}
+	}
+}
+
+func TestScopeSearchKeywordsNoBlocks(t *testing.T) {
+	b, store := testBot(t)
+	ctx := context.Background()
+	_ = store.AddKeyword(ctx, 1, 0, "postgresql")
+
+	got, err := b.scopeSearchKeywords(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("scopeSearchKeywords() error = %v", err)
+	}
+	if len(got) != 1 || got[0] != "postgresql" {
+		t.Errorf("scopeSearchKeywords() = %v, want [postgresql]", got)
+	}
+}
+
+func contains(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
 func TestLookbackPageViewNoResults(t *testing.T) {
 	b, store := testBot(t)
 	ctx := context.Background()

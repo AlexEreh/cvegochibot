@@ -26,6 +26,15 @@ scanner:
   # Timeout for a single outbound HTTP request made by a source provider.
   http_timeout: 20s
 
+digest:
+  # How often queued digest items are sent, for chats/topics that have
+  # enabled a digest threshold (below the instant-notification threshold,
+  # above which a match is held and batched instead of dropped — see README
+  # "Дайджест"). One bot-wide schedule, not per-scope. 0 disables sending
+  # (items still queue but are never delivered) — leave this set to
+  # something sane if any scope uses digest at all.
+  interval: 24h
+
 sources:
   nvd:
     base_url: "https://services.nvd.nist.gov/rest/json/cves/2.0"

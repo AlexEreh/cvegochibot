@@ -54,14 +54,21 @@ CREATE TABLE IF NOT EXISTS blacklist (
 );
 
 -- scope_settings holds per-(chat,topic) settings that aren't naturally a
--- row-per-item table like keywords/chat_sources. Currently just
--- min_severity, the threshold applied to the scope's default (unblocked)
--- keyword set — see models.Vulnerability.MeetsThreshold. A scope with no
--- row here has the zero value (models.SeverityAny — no threshold).
+-- row-per-item table like keywords/chat_sources: min_severity, the instant
+-- threshold applied to the scope's default (unblocked) keyword set,
+-- instant_disabled, its instant on/off switch, and digest_enabled/
+-- digest_min_severity, its digest threshold — see models.Vulnerability.Tier.
+-- A scope with no row here has every column's zero value (models.SeverityAny
+-- for both severities, instant enabled, digest disabled) — exactly the
+-- pre-digest, pre-instant-toggle behavior: no threshold, instant always on,
+-- nothing held for a digest.
 CREATE TABLE IF NOT EXISTS scope_settings (
-	chat_id      INTEGER NOT NULL,
-	topic_id     INTEGER NOT NULL DEFAULT 0,
-	min_severity INTEGER NOT NULL DEFAULT 0,
+	chat_id             INTEGER NOT NULL,
+	topic_id            INTEGER NOT NULL DEFAULT 0,
+	min_severity        INTEGER NOT NULL DEFAULT 0,
+	instant_disabled    INTEGER NOT NULL DEFAULT 0,
+	digest_enabled      INTEGER NOT NULL DEFAULT 0,
+	digest_min_severity INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (chat_id, topic_id)
 );
 
@@ -69,13 +76,19 @@ CREATE TABLE IF NOT EXISTS scope_settings (
 -- a chat/topic — see models.Block. Keywords belonging to a block live in
 -- block_keywords, not the main keywords table, which continues to hold
 -- only the scope's default (unblocked, scope_settings-thresholded) set.
+-- instant_disabled/digest_enabled/digest_min_severity mirror scope_settings'
+-- columns of the same name, at block granularity — see
+-- models.Vulnerability.Tier.
 CREATE TABLE IF NOT EXISTS blocks (
-	id           INTEGER PRIMARY KEY AUTOINCREMENT,
-	chat_id      INTEGER NOT NULL,
-	topic_id     INTEGER NOT NULL DEFAULT 0,
-	name         TEXT NOT NULL COLLATE NOCASE,
-	min_severity INTEGER NOT NULL DEFAULT 0,
-	created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+	chat_id             INTEGER NOT NULL,
+	topic_id            INTEGER NOT NULL DEFAULT 0,
+	name                TEXT NOT NULL COLLATE NOCASE,
+	min_severity        INTEGER NOT NULL DEFAULT 0,
+	instant_disabled    INTEGER NOT NULL DEFAULT 0,
+	digest_enabled      INTEGER NOT NULL DEFAULT 0,
+	digest_min_severity INTEGER NOT NULL DEFAULT 0,
+	created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	UNIQUE (chat_id, topic_id, name)
 );
 
@@ -83,6 +96,35 @@ CREATE TABLE IF NOT EXISTS block_keywords (
 	block_id INTEGER NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
 	keyword  TEXT NOT NULL COLLATE NOCASE,
 	PRIMARY KEY (block_id, keyword)
+);
+
+-- block_blacklist mirrors the top-level blacklist table, but scoped to one
+-- block: a phrase here suppresses a match through that block specifically,
+-- leaving the default set and every other block unaffected — see
+-- models.Block.Blacklist / models.Scope.Matches. Cascades on block deletion
+-- like block_keywords.
+CREATE TABLE IF NOT EXISTS block_blacklist (
+	block_id INTEGER NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
+	phrase   TEXT NOT NULL COLLATE NOCASE,
+	PRIMARY KEY (block_id, phrase)
+);
+
+-- digest_queue holds vulnerabilities matched at models.TierDigest, waiting
+-- for the next digest send (see Scanner.RunDigest) instead of an instant
+-- notification. block/keyword mirror models.MatchResult, so a digest line
+-- can show why the item was queued. A row is removed once its scope's
+-- digest is successfully sent (see ClearDigestQueueItems), or by Prune if
+-- it's still sitting here past the retention cutoff (a scope whose sends
+-- keep failing) — this table is transient working state, not history
+-- (that's vulnerability_sources).
+CREATE TABLE IF NOT EXISTS digest_queue (
+	chat_id   INTEGER NOT NULL,
+	topic_id  INTEGER NOT NULL DEFAULT 0,
+	group_key TEXT NOT NULL,
+	block     TEXT NOT NULL DEFAULT '',
+	keyword   TEXT NOT NULL DEFAULT '',
+	queued_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (chat_id, topic_id, group_key)
 );
 
 CREATE TABLE IF NOT EXISTS chat_sources (
@@ -152,6 +194,17 @@ CREATE TABLE IF NOT EXISTS threat_profiles (
 );
 `
 
+// Column and table names reused across multiple migrations entries below —
+// pulled out as constants purely to satisfy golangci-lint's goconst check,
+// not because they're referenced elsewhere.
+const (
+	colDigestEnabled     = "digest_enabled"
+	colDigestMinSeverity = "digest_min_severity"
+	colInstantDisabled   = "instant_disabled"
+	tblScopeSettings     = "scope_settings"
+	tblBlocks            = "blocks"
+)
+
 // migrations lists schema changes applied to a database that may already
 // exist from before this column was added — CREATE TABLE IF NOT EXISTS in
 // schema above only creates missing tables, it doesn't add columns to a
@@ -162,6 +215,25 @@ var migrations = []struct {
 }{
 	{"vulnerability_sources", "match_text", `ALTER TABLE vulnerability_sources ADD COLUMN match_text TEXT NOT NULL DEFAULT ''`},
 	{"vulnerability_sources", "vuln_updated_at", `ALTER TABLE vulnerability_sources ADD COLUMN vuln_updated_at TIMESTAMP`},
+	// digest_enabled defaults to 0 (false) on existing rows, not just new
+	// ones — critical for a scope/block that predates the digest feature to
+	// keep behaving exactly as before (nothing below its instant threshold
+	// is ever sent) instead of suddenly holding everything back for a
+	// digest it never configured. See models.Vulnerability.Tier's doc
+	// comment for why this is a bool rather than folded into the severity
+	// scale itself.
+	{tblScopeSettings, colDigestEnabled, `ALTER TABLE scope_settings ADD COLUMN digest_enabled INTEGER NOT NULL DEFAULT 0`},
+	{tblScopeSettings, colDigestMinSeverity, `ALTER TABLE scope_settings ADD COLUMN digest_min_severity INTEGER NOT NULL DEFAULT 0`},
+	{tblBlocks, colDigestEnabled, `ALTER TABLE blocks ADD COLUMN digest_enabled INTEGER NOT NULL DEFAULT 0`},
+	{tblBlocks, colDigestMinSeverity, `ALTER TABLE blocks ADD COLUMN digest_min_severity INTEGER NOT NULL DEFAULT 0`},
+	// instant_disabled defaults to 0 (false, i.e. instant notifications
+	// stay ON) on existing rows, not just new ones — a scope/block that
+	// predates this setting must keep sending instant notifications
+	// exactly as it always did. See models.Vulnerability.Tier's doc
+	// comment for the full reasoning (mirrors digest_enabled's, with the
+	// opposite default polarity).
+	{tblScopeSettings, colInstantDisabled, `ALTER TABLE scope_settings ADD COLUMN instant_disabled INTEGER NOT NULL DEFAULT 0`},
+	{tblBlocks, colInstantDisabled, `ALTER TABLE blocks ADD COLUMN instant_disabled INTEGER NOT NULL DEFAULT 0`},
 }
 
 func applyMigrations(ctx context.Context, db *sql.DB) error {
@@ -530,6 +602,75 @@ func (s *Store) SetScopeSeverity(ctx context.Context, chatID int64, topicID int,
 	return nil
 }
 
+// GetScopeInstantDisabled reports whether chatID/topicID's default
+// (unblocked) keyword set has instant notifications turned off — see
+// models.Vulnerability.Tier. False (instant enabled) if never set,
+// matching a fresh scope_settings row's column default and every
+// pre-existing scope's actual behavior before this setting existed.
+func (s *Store) GetScopeInstantDisabled(ctx context.Context, chatID int64, topicID int) (bool, error) {
+	var disabled bool
+	err := s.db.QueryRowContext(ctx,
+		`SELECT instant_disabled FROM scope_settings WHERE chat_id = ? AND topic_id = ?`,
+		chatID, topicID,
+	).Scan(&disabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("storage: reading scope instant-disabled: %w", err)
+	}
+	return disabled, nil
+}
+
+// SetScopeInstantDisabled sets chatID/topicID's default (unblocked)
+// keyword set's instant on/off switch — see GetScopeInstantDisabled.
+func (s *Store) SetScopeInstantDisabled(ctx context.Context, chatID int64, topicID int, disabled bool) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO scope_settings (chat_id, topic_id, instant_disabled) VALUES (?, ?, ?)
+		 ON CONFLICT (chat_id, topic_id) DO UPDATE SET instant_disabled = excluded.instant_disabled`,
+		chatID, topicID, disabled,
+	)
+	if err != nil {
+		return fmt.Errorf("storage: setting scope instant-disabled: %w", err)
+	}
+	return nil
+}
+
+// GetScopeDigestSeverity returns chatID/topicID's digest threshold for its
+// default (unblocked) keyword set: whether digest is enabled at all, and if
+// so, the minimum severity held for it — see models.Vulnerability.Tier.
+// Disabled/models.SeverityAny if never set, matching a fresh scope_settings
+// row's column defaults.
+func (s *Store) GetScopeDigestSeverity(ctx context.Context, chatID int64, topicID int) (bool, models.SeverityLevel, error) {
+	var enabled bool
+	var level int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT digest_enabled, digest_min_severity FROM scope_settings WHERE chat_id = ? AND topic_id = ?`,
+		chatID, topicID,
+	).Scan(&enabled, &level)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, models.SeverityAny, nil
+	}
+	if err != nil {
+		return false, models.SeverityAny, fmt.Errorf("storage: reading scope digest severity: %w", err)
+	}
+	return enabled, models.SeverityLevel(level), nil
+}
+
+// SetScopeDigestSeverity sets chatID/topicID's digest threshold for its
+// default (unblocked) keyword set — see GetScopeDigestSeverity.
+func (s *Store) SetScopeDigestSeverity(ctx context.Context, chatID int64, topicID int, enabled bool, level models.SeverityLevel) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO scope_settings (chat_id, topic_id, digest_enabled, digest_min_severity) VALUES (?, ?, ?, ?)
+		 ON CONFLICT (chat_id, topic_id) DO UPDATE SET digest_enabled = excluded.digest_enabled, digest_min_severity = excluded.digest_min_severity`,
+		chatID, topicID, enabled, int(level),
+	)
+	if err != nil {
+		return fmt.Errorf("storage: setting scope digest severity: %w", err)
+	}
+	return nil
+}
+
 // AddBlock creates a new, empty block named name in chatID/topicID.
 // Reports a wrapped models.ErrBlockExists if a block with that name
 // (matched case-insensitively — the column is COLLATE NOCASE) already
@@ -582,6 +723,42 @@ func (s *Store) SetBlockSeverity(ctx context.Context, chatID int64, topicID int,
 	return n > 0, nil
 }
 
+// SetBlockInstantDisabled sets name's instant on/off switch — see
+// GetScopeInstantDisabled — reporting whether a block with that name
+// existed.
+func (s *Store) SetBlockInstantDisabled(ctx context.Context, chatID int64, topicID int, name string, disabled bool) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE blocks SET instant_disabled = ? WHERE chat_id = ? AND topic_id = ? AND name = ?`,
+		disabled, chatID, topicID, name,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: setting block instant-disabled: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: setting block instant-disabled: %w", err)
+	}
+	return n > 0, nil
+}
+
+// SetBlockDigestSeverity sets name's digest threshold — see
+// GetScopeDigestSeverity — reporting whether a block with that name
+// existed.
+func (s *Store) SetBlockDigestSeverity(ctx context.Context, chatID int64, topicID int, name string, enabled bool, level models.SeverityLevel) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE blocks SET digest_enabled = ?, digest_min_severity = ? WHERE chat_id = ? AND topic_id = ? AND name = ?`,
+		enabled, int(level), chatID, topicID, name,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: setting block digest severity: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: setting block digest severity: %w", err)
+	}
+	return n > 0, nil
+}
+
 // AddBlockKeyword adds keyword to the named block, reporting whether the
 // block existed (a keyword can't be added to one that doesn't).
 func (s *Store) AddBlockKeyword(ctx context.Context, chatID int64, topicID int, name, keyword string) (bool, error) {
@@ -623,6 +800,82 @@ func (s *Store) RemoveBlockKeyword(ctx context.Context, chatID int64, topicID in
 	return n > 0, nil
 }
 
+// AddBlockBlacklist adds phrase to the named block's own blacklist — see
+// block_blacklist's doc comment for what it does to matching. Reports
+// whether the block existed (a term can't be added to one that doesn't).
+func (s *Store) AddBlockBlacklist(ctx context.Context, chatID int64, topicID int, name, phrase string) (bool, error) {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO block_blacklist (block_id, phrase)
+		 SELECT id, ? FROM blocks WHERE chat_id = ? AND topic_id = ? AND name = ?
+		 ON CONFLICT (block_id, phrase) DO NOTHING`,
+		phrase, chatID, topicID, name,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: adding block blacklist entry: %w", err)
+	}
+	// A duplicate phrase hits ON CONFLICT DO NOTHING (0 rows affected)
+	// despite the block existing, so existence is checked separately —
+	// same reasoning as AddBlockKeyword.
+	exists, err := s.blockExists(ctx, chatID, topicID, name)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// RemoveBlockBlacklist removes phrase from the named block's blacklist,
+// reporting whether it was actually present.
+func (s *Store) RemoveBlockBlacklist(ctx context.Context, chatID int64, topicID int, name, phrase string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM block_blacklist WHERE phrase = ? AND block_id = (
+		 	SELECT id FROM blocks WHERE chat_id = ? AND topic_id = ? AND name = ?
+		 )`,
+		phrase, chatID, topicID, name,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: removing block blacklist entry: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: removing block blacklist entry: %w", err)
+	}
+	return n > 0, nil
+}
+
+// blockBlacklists returns every block's own blacklist for chatID/topicID,
+// keyed by block name — a separate query from ListBlocks' keyword JOIN
+// rather than a second LEFT JOIN in the same query, which would produce a
+// keywords × blacklist-terms cross product per block that then needs
+// deduplicating in Go; a second round-trip is simpler and ListBlocks isn't
+// a hot path.
+func (s *Store) blockBlacklists(ctx context.Context, chatID int64, topicID int) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT b.name, bl.phrase
+		 FROM block_blacklist bl
+		 JOIN blocks b ON b.id = bl.block_id
+		 WHERE b.chat_id = ? AND b.topic_id = ?
+		 ORDER BY b.name, bl.phrase`,
+		chatID, topicID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("storage: listing block blacklists: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string][]string)
+	for rows.Next() {
+		var name, phrase string
+		if err := rows.Scan(&name, &phrase); err != nil {
+			return nil, fmt.Errorf("storage: scanning block blacklist: %w", err)
+		}
+		out[name] = append(out[name], phrase)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: listing block blacklists: %w", err)
+	}
+	return out, nil
+}
+
 func (s *Store) blockExists(ctx context.Context, chatID int64, topicID int, name string) (bool, error) {
 	var exists int
 	err := s.db.QueryRowContext(ctx,
@@ -642,7 +895,7 @@ func (s *Store) blockExists(ctx context.Context, chatID int64, topicID int, name
 // populated with its keywords, ordered by name.
 func (s *Store) ListBlocks(ctx context.Context, chatID int64, topicID int) ([]models.Block, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT b.name, b.min_severity, bk.keyword
+		`SELECT b.name, b.min_severity, b.instant_disabled, b.digest_enabled, b.digest_min_severity, bk.keyword
 		 FROM blocks b
 		 LEFT JOIN block_keywords bk ON bk.block_id = b.id
 		 WHERE b.chat_id = ? AND b.topic_id = ?
@@ -658,14 +911,21 @@ func (s *Store) ListBlocks(ctx context.Context, chatID int64, topicID int) ([]mo
 	byName := make(map[string]*models.Block)
 	for rows.Next() {
 		var name string
-		var minSeverity int
+		var minSeverity, digestMinSeverity int
+		var instantDisabled, digestEnabled bool
 		var keyword sql.NullString
-		if err := rows.Scan(&name, &minSeverity, &keyword); err != nil {
+		if err := rows.Scan(&name, &minSeverity, &instantDisabled, &digestEnabled, &digestMinSeverity, &keyword); err != nil {
 			return nil, fmt.Errorf("storage: scanning block: %w", err)
 		}
 		blk, ok := byName[name]
 		if !ok {
-			blk = &models.Block{Name: name, MinSeverity: models.SeverityLevel(minSeverity)}
+			blk = &models.Block{
+				Name:              name,
+				MinSeverity:       models.SeverityLevel(minSeverity),
+				InstantDisabled:   instantDisabled,
+				DigestEnabled:     digestEnabled,
+				DigestMinSeverity: models.SeverityLevel(digestMinSeverity),
+			}
 			byName[name] = blk
 			order = append(order, name)
 		}
@@ -677,9 +937,16 @@ func (s *Store) ListBlocks(ctx context.Context, chatID int64, topicID int) ([]mo
 		return nil, fmt.Errorf("storage: listing blocks: %w", err)
 	}
 
+	blacklists, err := s.blockBlacklists(ctx, chatID, topicID)
+	if err != nil {
+		return nil, err
+	}
+
 	out := make([]models.Block, 0, len(order))
 	for _, name := range order {
-		out = append(out, *byName[name])
+		blk := *byName[name]
+		blk.Blacklist = blacklists[name]
+		out = append(out, blk)
 	}
 	return out, nil
 }
@@ -726,6 +993,14 @@ func (s *Store) ListScopes(ctx context.Context) ([]models.Scope, error) {
 		if err != nil {
 			return nil, err
 		}
+		instantDisabled, err := s.GetScopeInstantDisabled(ctx, k.chatID, k.topicID)
+		if err != nil {
+			return nil, err
+		}
+		digestEnabled, digestMinSeverity, err := s.GetScopeDigestSeverity(ctx, k.chatID, k.topicID)
+		if err != nil {
+			return nil, err
+		}
 		blocks, err := s.ListBlocks(ctx, k.chatID, k.topicID)
 		if err != nil {
 			return nil, err
@@ -739,13 +1014,16 @@ func (s *Store) ListScopes(ctx context.Context) ([]models.Scope, error) {
 			return nil, err
 		}
 		scopes = append(scopes, models.Scope{
-			ChatID:      k.chatID,
-			TopicID:     k.topicID,
-			Keywords:    kws,
-			MinSeverity: minSeverity,
-			Blocks:      blocks,
-			Blacklist:   blacklist,
-			Sources:     srcs,
+			ChatID:            k.chatID,
+			TopicID:           k.topicID,
+			Keywords:          kws,
+			MinSeverity:       minSeverity,
+			InstantDisabled:   instantDisabled,
+			DigestEnabled:     digestEnabled,
+			DigestMinSeverity: digestMinSeverity,
+			Blocks:            blocks,
+			Blacklist:         blacklist,
+			Sources:           srcs,
 		})
 	}
 	return scopes, nil
@@ -858,6 +1136,166 @@ func (s *Store) UpsertVulnerabilitySource(ctx context.Context, groupKey, source,
 	return nil
 }
 
+// QueueDigest records that groupKey matched chatID/topicID at
+// models.TierDigest (via block, or "" for the default keyword set, and
+// keyword — mirroring models.MatchResult), to be sent in the scope's next
+// digest instead of instantly. A no-op if the same scope/groupKey is
+// already queued (its primary key), so a vulnerability re-matched on a
+// later poll before its digest has gone out doesn't duplicate.
+func (s *Store) QueueDigest(ctx context.Context, chatID int64, topicID int, groupKey, block, keyword string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO digest_queue (chat_id, topic_id, group_key, block, keyword) VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT (chat_id, topic_id, group_key) DO NOTHING`,
+		chatID, topicID, groupKey, block, keyword,
+	)
+	if err != nil {
+		return fmt.Errorf("storage: queuing digest item: %w", err)
+	}
+	return nil
+}
+
+// ListDigestScopes returns every chat/topic that currently has at least one
+// item queued for digest, so Scanner.RunDigest doesn't need to check every
+// configured scope on each cycle — most have nothing pending.
+func (s *Store) ListDigestScopes(ctx context.Context) ([]models.ScopeKey, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT chat_id, topic_id FROM digest_queue`)
+	if err != nil {
+		return nil, fmt.Errorf("storage: listing digest scopes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var keys []models.ScopeKey
+	for rows.Next() {
+		var k models.ScopeKey
+		if err := rows.Scan(&k.ChatID, &k.TopicID); err != nil {
+			return nil, fmt.Errorf("storage: scanning digest scope: %w", err)
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: listing digest scopes: %w", err)
+	}
+	return keys, nil
+}
+
+// ListDigestQueue returns every vulnerability currently queued for
+// chatID/topicID's digest, oldest-queued first, joined against
+// vulnerability_sources for display (title/url/every source reporting it —
+// the same aggregation SearchVulnerabilities does). A queued group_key with
+// no matching vulnerability_sources rows (should not happen in practice —
+// nothing queues a group_key without having just upserted it — but Prune
+// runs independently and could in principle race a very long-queued item)
+// is silently skipped rather than rendered with empty fields.
+func (s *Store) ListDigestQueue(ctx context.Context, chatID int64, topicID int) ([]models.DigestEntry, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT dq.group_key, dq.block, dq.keyword, vs.source, vs.title, vs.url
+		 FROM digest_queue dq
+		 JOIN vulnerability_sources vs ON vs.group_key = dq.group_key
+		 WHERE dq.chat_id = ? AND dq.topic_id = ?
+		 ORDER BY dq.queued_at, dq.group_key, vs.source`,
+		chatID, topicID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("storage: listing digest queue: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	order := make([]string, 0)
+	byKey := make(map[string]*models.DigestEntry)
+	for rows.Next() {
+		var groupKey, block, keyword, source, title, url string
+		if err := rows.Scan(&groupKey, &block, &keyword, &source, &title, &url); err != nil {
+			return nil, fmt.Errorf("storage: scanning digest queue entry: %w", err)
+		}
+		e, ok := byKey[groupKey]
+		if !ok {
+			e = &models.DigestEntry{GroupKey: groupKey, Title: title, URL: url, Block: block, Keyword: keyword}
+			byKey[groupKey] = e
+			order = append(order, groupKey)
+		}
+		e.Sources = append(e.Sources, source)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: listing digest queue: %w", err)
+	}
+
+	out := make([]models.DigestEntry, 0, len(order))
+	for _, key := range order {
+		out = append(out, *byKey[key])
+	}
+	return out, nil
+}
+
+// ClearDigestQueueItems removes exactly the given group keys from
+// chatID/topicID's digest queue — called after those specific entries have
+// been sent successfully. Deliberately scoped to specific group keys rather
+// than clearing everything currently queued for the scope: a scope's queue
+// is populated by an independent goroutine (the scanner's poll loop) at any
+// time, so a blanket "clear everything for this scope" between when the
+// digest sender read the queue and when it deletes would silently drop any
+// item queued in that window — it was never included in the digest that
+// was actually sent, yet would be deleted anyway and (since QueueDigest's
+// caller already marks it seen) never offered again. Scoping the DELETE to
+// exactly what was read and sent closes that window. A nil/empty groupKeys
+// is a no-op, not an error — nothing to delete.
+func (s *Store) ClearDigestQueueItems(ctx context.Context, chatID int64, topicID int, groupKeys []string) error {
+	if len(groupKeys) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(groupKeys))
+	args := make([]any, 0, len(groupKeys)+2)
+	args = append(args, chatID, topicID)
+	for i, gk := range groupKeys {
+		placeholders[i] = "?"
+		args = append(args, gk)
+	}
+	// #nosec G202 -- placeholders holds only literal "?" marks (one per
+	// groupKeys entry, built above); every actual value is passed through
+	// args as a bound parameter, never interpolated into the query string.
+	query := `DELETE FROM digest_queue WHERE chat_id = ? AND topic_id = ? AND group_key IN (` + strings.Join(placeholders, ",") + `)`
+	if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("storage: clearing digest queue items: %w", err)
+	}
+	return nil
+}
+
+// ClearScope removes every keyword, source, block (and its keywords via
+// block_keywords' ON DELETE CASCADE), blacklist entry, severity/digest
+// threshold setting, and pending digest_queue item for chatID/topicID — the
+// full reset a settings import (/import) performs before applying the
+// imported configuration, so a scope with pre-existing settings ends up
+// with exactly what was imported, not a merge of old and new. digest_queue
+// is included deliberately: without it, a vulnerability already queued for
+// this scope's next digest (via a block/keyword the import is about to
+// remove) would survive untouched and still go out later, referencing
+// configuration the admin just told the bot to forget — silently
+// contradicting /import's "replaces everything" promise. Runs in a single
+// transaction so a failure partway through doesn't leave a mixed old/new
+// state (and so the block deletion's foreign-key cascade to block_keywords
+// stays atomic with everything else).
+func (s *Store) ClearScope(ctx context.Context, chatID int64, topicID int) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: starting transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmts := []string{
+		`DELETE FROM keywords WHERE chat_id = ? AND topic_id = ?`,
+		`DELETE FROM chat_sources WHERE chat_id = ? AND topic_id = ?`,
+		`DELETE FROM blocks WHERE chat_id = ? AND topic_id = ?`,
+		`DELETE FROM blacklist WHERE chat_id = ? AND topic_id = ?`,
+		`DELETE FROM scope_settings WHERE chat_id = ? AND topic_id = ?`,
+		`DELETE FROM digest_queue WHERE chat_id = ? AND topic_id = ?`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt, chatID, topicID); err != nil {
+			return fmt.Errorf("storage: clearing scope: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
 // Prune deletes bookkeeping rows older than cutoff from
 // seen_vulnerabilities and vulnerability_sources — the two tables that
 // otherwise grow without bound over the lifetime of the bot. It's safe to
@@ -866,26 +1304,40 @@ func (s *Store) UpsertVulnerabilitySource(ctx context.Context, groupKey, source,
 // one; neither is needed once a vulnerability is old enough that no
 // provider's incremental window could possibly re-offer it (see
 // internal/config's Storage.Retention doc for sizing guidance).
-func (s *Store) Prune(ctx context.Context, cutoff time.Time) (seenRemoved, sourcesRemoved int64, err error) {
+func (s *Store) Prune(ctx context.Context, cutoff time.Time) (seenRemoved, sourcesRemoved, digestRemoved int64, err error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM seen_vulnerabilities WHERE seen_at < ?`, cutoff)
 	if err != nil {
-		return 0, 0, fmt.Errorf("storage: pruning seen_vulnerabilities: %w", err)
+		return 0, 0, 0, fmt.Errorf("storage: pruning seen_vulnerabilities: %w", err)
 	}
 	seenRemoved, err = res.RowsAffected()
 	if err != nil {
-		return 0, 0, fmt.Errorf("storage: pruning seen_vulnerabilities: %w", err)
+		return 0, 0, 0, fmt.Errorf("storage: pruning seen_vulnerabilities: %w", err)
 	}
 
 	res, err = s.db.ExecContext(ctx, `DELETE FROM vulnerability_sources WHERE updated_at < ?`, cutoff)
 	if err != nil {
-		return seenRemoved, 0, fmt.Errorf("storage: pruning vulnerability_sources: %w", err)
+		return seenRemoved, 0, 0, fmt.Errorf("storage: pruning vulnerability_sources: %w", err)
 	}
 	sourcesRemoved, err = res.RowsAffected()
 	if err != nil {
-		return seenRemoved, 0, fmt.Errorf("storage: pruning vulnerability_sources: %w", err)
+		return seenRemoved, 0, 0, fmt.Errorf("storage: pruning vulnerability_sources: %w", err)
 	}
 
-	return seenRemoved, sourcesRemoved, nil
+	// digest_queue rows are normally short-lived (cleared as soon as their
+	// scope's digest sends — see ClearDigestQueueItems), but a scope whose
+	// sends keep failing (e.g. the bot was removed from the chat) would
+	// otherwise accumulate zombie rows forever. Bounding them by the same
+	// cutoff as everything else keeps that growth bounded too.
+	res, err = s.db.ExecContext(ctx, `DELETE FROM digest_queue WHERE queued_at < ?`, cutoff)
+	if err != nil {
+		return seenRemoved, sourcesRemoved, 0, fmt.Errorf("storage: pruning digest_queue: %w", err)
+	}
+	digestRemoved, err = res.RowsAffected()
+	if err != nil {
+		return seenRemoved, sourcesRemoved, 0, fmt.Errorf("storage: pruning digest_queue: %w", err)
+	}
+
+	return seenRemoved, sourcesRemoved, digestRemoved, nil
 }
 
 // Vacuum reclaims disk space freed by Prune's deletions. SQLite's VACUUM
@@ -988,7 +1440,7 @@ func (s *Store) SearchVulnerabilities(ctx context.Context, chatID int64, topicID
 
 		g, ok := groups[groupKey]
 		if !ok {
-			g = &group{result: models.LookbackResult{GroupKey: groupKey, Title: title, URL: url}}
+			g = &group{result: models.LookbackResult{GroupKey: groupKey, Title: title, URL: url, Description: matchText}}
 			groups[groupKey] = g
 			order = append(order, groupKey)
 		}

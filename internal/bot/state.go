@@ -30,6 +30,13 @@ const (
 	// pendingBlacklistAdd captures text to add as blacklist terms for the
 	// scope — see handlePendingBlacklistAdd.
 	pendingBlacklistAdd
+	// pendingBlockBlacklistAdd captures text to add as blacklist terms for
+	// an existing block — see pendingState.blockIndex for which one.
+	pendingBlockBlacklistAdd
+	// pendingImportSettings captures an uploaded document (not text) as a
+	// /export-format JSON file to apply via /import — see
+	// handlePendingImportSettings.
+	pendingImportSettings
 )
 
 // pendingState is what Bot.pending maps a key to.
@@ -40,7 +47,7 @@ type pendingState struct {
 	// scope's ListBlocks result at the time the prompt was shown — same
 	// eventual-consistency tradeoff as keyword deletion by index
 	// elsewhere in this package. Only meaningful when kind ==
-	// pendingBlockKeyword.
+	// pendingBlockKeyword or pendingBlockBlacklistAdd.
 	blockIndex int
 }
 
@@ -54,6 +61,12 @@ func (b *Bot) setPending(key pendingKey, kind pendingKind) {
 // should be added as a keyword/phrase to the blockIndex'th block.
 func (b *Bot) setPendingBlockKeyword(key pendingKey, blockIndex int) {
 	b.setPendingState(key, pendingState{kind: pendingBlockKeyword, blockIndex: blockIndex})
+}
+
+// setPendingBlockBlacklistAdd records that the next plain-text message from
+// key should be added as blacklist terms to the blockIndex'th block.
+func (b *Bot) setPendingBlockBlacklistAdd(key pendingKey, blockIndex int) {
+	b.setPendingState(key, pendingState{kind: pendingBlockBlacklistAdd, blockIndex: blockIndex})
 }
 
 func (b *Bot) setPendingState(key pendingKey, state pendingState) {

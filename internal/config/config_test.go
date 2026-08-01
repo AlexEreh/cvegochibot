@@ -21,6 +21,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Scanner.PollInterval != 15*time.Minute {
 		t.Errorf("Scanner.PollInterval = %v, want default 15m", cfg.Scanner.PollInterval)
 	}
+	if cfg.Digest.Interval != 24*time.Hour {
+		t.Errorf("Digest.Interval = %v, want default 24h", cfg.Digest.Interval)
+	}
 	if cfg.Sources.NVD.ResultsPerPage != 200 {
 		t.Errorf("Sources.NVD.ResultsPerPage = %d, want default 200", cfg.Sources.NVD.ResultsPerPage)
 	}
@@ -62,6 +65,19 @@ func TestThreatModelEnvVars(t *testing.T) {
 	}
 	if cfg.ThreatModel.LangFuse.SecretKey != "sk-lf-test" {
 		t.Errorf("LangFuse.SecretKey = %q", cfg.ThreatModel.LangFuse.SecretKey)
+	}
+}
+
+func TestDigestIntervalEnvVar(t *testing.T) {
+	t.Setenv("BOT_TOKEN", "123456:fake-token")
+	t.Setenv("BOT_DIGEST_INTERVAL", "1h")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Digest.Interval != time.Hour {
+		t.Errorf("Digest.Interval = %v, want 1h from BOT_DIGEST_INTERVAL", cfg.Digest.Interval)
 	}
 }
 

@@ -40,6 +40,23 @@ type ScannerConfig struct {
 	HTTPTimeout  time.Duration `koanf:"http_timeout"`
 }
 
+// DigestConfig controls the periodic digest sender (see
+// scanner.Scanner.RunDigest). It's a single, bot-wide schedule rather than
+// per-scope: every chat/topic that has enabled a digest threshold (see
+// README's "Дайджест" section) shares the same send interval, the same
+// tradeoff scanner.poll_interval and storage.housekeeping_interval already
+// make — one config knob instead of a per-scope cron scheduler.
+type DigestConfig struct {
+	// Interval is how often queued digest items are sent. 0 or negative
+	// disables sending entirely — items still queue (matched vulnerabilities
+	// below a scope's instant threshold but above its digest one) but are
+	// never delivered, so leaving this unset after enabling a digest
+	// threshold would silently accumulate an ever-growing, never-sent queue;
+	// the default is a sensible always-on interval specifically so that
+	// doesn't happen by omission.
+	Interval time.Duration `koanf:"interval"`
+}
+
 // LLMConfig holds OpenAI-compatible chat completions settings for
 // /threatmodel. BaseURL, APIKey, and Model must all be set for the feature
 // to be enabled; it's off by default (empty APIKey) since it's an optional
@@ -142,6 +159,7 @@ type Config struct {
 	Telegram    TelegramConfig    `koanf:"telegram"`
 	Storage     StorageConfig     `koanf:"storage"`
 	Scanner     ScannerConfig     `koanf:"scanner"`
+	Digest      DigestConfig      `koanf:"digest"`
 	Sources     SourcesConfig     `koanf:"sources"`
 	Log         LogConfig         `koanf:"log"`
 	Admin       AdminConfig       `koanf:"admin"`
@@ -170,6 +188,7 @@ var envKeyMap = map[string]string{
 	"STORAGE_HOUSEKEEPING_INTERVAL": "storage.housekeeping_interval",
 	"SCANNER_POLL_INTERVAL":         "scanner.poll_interval",
 	"SCANNER_HTTP_TIMEOUT":          "scanner.http_timeout",
+	"DIGEST_INTERVAL":               "digest.interval",
 	"NVD_BASE_URL":                  "sources.nvd.base_url",
 	"NVD_API_KEY":                   "sources.nvd.api_key",
 	"NVD_RESULTS_PER_PAGE":          "sources.nvd.results_per_page",
@@ -206,6 +225,9 @@ func defaults() Config {
 		Scanner: ScannerConfig{
 			PollInterval: 15 * time.Minute,
 			HTTPTimeout:  20 * time.Second,
+		},
+		Digest: DigestConfig{
+			Interval: 24 * time.Hour,
 		},
 		Sources: SourcesConfig{
 			NVD: NVDConfig{

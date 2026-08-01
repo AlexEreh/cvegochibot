@@ -84,7 +84,7 @@ func orEmptyKeyboard(kb *telego.InlineKeyboardMarkup) *telego.InlineKeyboardMark
 // keyboard). The keyboard is nil when there's nothing to paginate (zero or
 // one page).
 func (b *Bot) lookbackPageView(ctx context.Context, chatID int64, topicID, page int) (string, *telego.InlineKeyboardMarkup, error) {
-	keywords, err := b.store.ListKeywords(ctx, chatID, topicID)
+	keywords, err := b.scopeSearchKeywords(ctx, chatID, topicID)
 	if err != nil {
 		return "", nil, err
 	}
@@ -134,6 +134,37 @@ func (b *Bot) lookbackPageView(ctx context.Context, chatID int64, topicID, page 
 	}
 
 	return sb.String(), kb, nil
+}
+
+// scopeSearchKeywords returns every keyword /lookback should search by: the
+// scope's default (unblocked) set plus every block's keywords. A
+// vulnerability that only matches through a block (not the default set)
+// should still be findable — /lookback doesn't track or display which set
+// would have matched (LookbackResult carries no MatchResult), it only needs
+// the union of everything that could possibly match, exactly like the live
+// scanner considers both when matching a scope (see models.Scope.Matches).
+// Without this, a scope whose keywords live entirely in a block (no default
+// keywords at all) would incorrectly report "not configured", and a scope
+// with both would silently miss any result that only matches via a block.
+func (b *Bot) scopeSearchKeywords(ctx context.Context, chatID int64, topicID int) ([]string, error) {
+	keywords, err := b.store.ListKeywords(ctx, chatID, topicID)
+	if err != nil {
+		return nil, err
+	}
+	blocks, err := b.store.ListBlocks(ctx, chatID, topicID)
+	if err != nil {
+		return nil, err
+	}
+	if len(blocks) == 0 {
+		return keywords, nil
+	}
+
+	all := make([]string, 0, len(keywords)+len(blocks)*2)
+	all = append(all, keywords...)
+	for _, blk := range blocks {
+		all = append(all, blk.Keywords...)
+	}
+	return all, nil
 }
 
 // emptyLookbackText renders the "nothing found" message together with each

@@ -112,6 +112,12 @@ func run() error {
 		runHousekeeping(ctx, store, cfg.Storage.Retention, cfg.Storage.HousekeepingInterval, logger)
 	}()
 
+	digestDone := make(chan struct{})
+	go func() {
+		defer close(digestDone)
+		sc.RunDigest(ctx, cfg.Digest.Interval)
+	}()
+
 	botDone := make(chan error, 1)
 	go func() {
 		botDone <- tgBot.Start()
@@ -124,6 +130,7 @@ func run() error {
 		stop()
 		<-scannerDone
 		<-housekeepingDone
+		<-digestDone
 		return err
 	case <-ctx.Done():
 		logger.Info("shutdown signal received")
@@ -137,6 +144,7 @@ func run() error {
 	<-botDone
 	<-scannerDone
 	<-housekeepingDone
+	<-digestDone
 
 	return nil
 }
@@ -202,15 +210,15 @@ func runHousekeeping(ctx context.Context, store *storage.Store, retention, inter
 
 	run := func() {
 		cutoff := time.Now().Add(-retention)
-		seenRemoved, sourcesRemoved, err := store.Prune(ctx, cutoff)
+		seenRemoved, sourcesRemoved, digestRemoved, err := store.Prune(ctx, cutoff)
 		if err != nil {
 			logger.Error("pruning old database records", "error", err)
 			return
 		}
-		if seenRemoved == 0 && sourcesRemoved == 0 {
+		if seenRemoved == 0 && sourcesRemoved == 0 && digestRemoved == 0 {
 			return
 		}
-		logger.Info("pruned old database records", "seen_removed", seenRemoved, "sources_removed", sourcesRemoved, "cutoff", cutoff)
+		logger.Info("pruned old database records", "seen_removed", seenRemoved, "sources_removed", sourcesRemoved, "digest_removed", digestRemoved, "cutoff", cutoff)
 		if err := store.Vacuum(ctx); err != nil {
 			logger.Error("vacuuming database", "error", err)
 		}

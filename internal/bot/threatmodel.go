@@ -17,6 +17,7 @@ import (
 	th "github.com/mymmrac/telego/telegohandler"
 	tu "github.com/mymmrac/telego/telegoutil"
 
+	"github.com/alexereshkin/cvegochibot/internal/models"
 	"github.com/alexereshkin/cvegochibot/internal/threatmodel"
 )
 
@@ -25,6 +26,7 @@ const (
 	cbThreatModelRegen  = "tm:regen"
 	cbThreatModelDelete = "tm:del"
 	cbThreatModelAddKw  = "tm:addkw"
+	cbThreatModelChains = "tm:chains"
 	cbThreatModelClose  = "tm:close"
 )
 
@@ -38,6 +40,24 @@ const threatModelPromptText = "✍️ Опишите одним сообщени
 	"По описанию будут сгенерированы модель нарушителя, модель угроз и предложены ключевые слова для поиска уязвимостей."
 
 const threatModelGeneratingText = "⏳ Генерирую модель нарушителя, модель угроз и ключевые слова — это может занять до минуты…"
+
+const threatModelChainsGeneratingText = "⏳ Ищу цепочки атак среди найденных уязвимостей — это может занять до минуты…"
+
+// threatModelChainsEmptyDataText is shown when there are no candidate
+// vulnerabilities to analyze at all — distinct from "analyzed some, found
+// no plausible chain" (threatModelChainsNoneFoundText), since this one
+// means the LLM was never even called.
+const threatModelChainsEmptyDataText = "🔗 Недостаточно данных для анализа цепочек: по ключевым словам этого чата" +
+	" (включая блоки) пока ничего не найдено — см. /lookback."
+
+const threatModelChainsNoneFoundText = "🔗 Среди найденных уязвимостей правдоподобных цепочек эксплуатации не обнаружено."
+
+// maxChainCandidatesFromScope caps how many of a scope's matched
+// vulnerabilities are gathered as attack-chain candidates, before they
+// even reach threatmodel.GenerateChains's own cap.
+// storage.SearchVulnerabilities returns newest-first, so this keeps the
+// most recent (most likely still-relevant) matches.
+const maxChainCandidatesFromScope = 40
 
 // generationCacheTTL bounds how long a generated result's keywords stay
 // available to accept via the "add as keywords" button, mirroring
@@ -140,6 +160,7 @@ func threatModelMenuView(description string, configured bool) (string, *telego.I
 		rows = append(rows,
 			tu.InlineKeyboardRow(tu.InlineKeyboardButton("🔁 Перегенерировать").WithCallbackData(cbThreatModelRegen)),
 			tu.InlineKeyboardRow(tu.InlineKeyboardButton("✏️ Изменить описание").WithCallbackData(cbThreatModelStart)),
+			tu.InlineKeyboardRow(tu.InlineKeyboardButton("🔗 Цепочки атак").WithCallbackData(cbThreatModelChains)),
 		)
 	} else {
 		text += "\n\n⚠️ Генерация не настроена — доступны только просмотр и удаление сохранённого профиля. Подробности — в README, раздел «/threatmodel»."
@@ -200,6 +221,19 @@ func (b *Bot) handleThreatModelCallback(ctx context.Context, query telego.Callba
 		}
 		b.confirmThreatModelKeywords(ctx, query, chatID, topicID, messageID)
 
+	case cbThreatModelChains:
+		if !b.guardAdminCallback(ctx, query, chatID, chatType) {
+			return
+		}
+		// Defense in depth: threatModelMenuView omits this button when
+		// unconfigured, but a menu message rendered before the LLM config
+		// was removed (and the bot restarted) could still show a stale one.
+		if !b.threatModel.Configured() {
+			b.answerCallback(ctx, query.ID, "⚠️ Генерация не настроена.", true)
+			return
+		}
+		b.generateAttackChains(ctx, query, chatID, topicID, messageID)
+
 	case cbThreatModelClose:
 		b.clearPending(pendingKey{chatID: chatID, topicID: topicID, userID: query.From.ID})
 		b.editMenu(ctx, chatID, messageID, "Закрыто. /threatmodel — открыть снова.",
@@ -234,6 +268,254 @@ func (b *Bot) regenerateThreatModel(ctx context.Context, query telego.CallbackQu
 	b.cacheThreatModelKeywords(chatID, topicID, result.Keywords)
 	text, kb := renderThreatModelResult(result)
 	b.editMenu(ctx, chatID, messageID, text, kb)
+}
+
+// generateAttackChains handles cbThreatModelChains: gathers chatID/topicID's
+// currently-matched vulnerabilities (the same set /lookback shows) as
+// candidates, asks the LLM to identify plausible attack chains among them,
+// and shows the result. Distinguishes "nothing to analyze" (no candidates
+// at all — never calls the LLM) from "analyzed, found nothing" (LLM ran,
+// found no plausible chain) with different messages, since they mean very
+// different things to the person reading them.
+func (b *Bot) generateAttackChains(ctx context.Context, query telego.CallbackQuery, chatID int64, topicID, messageID int) {
+	description, profileOK, profileErr := b.store.GetThreatProfile(ctx, chatID, topicID)
+	if decideChainsProfileOutcome(profileOK, profileErr) != actionChainsProceed {
+		if profileErr != nil {
+			b.logger.Error("reading threat profile", "chat_id", chatID, "error", profileErr)
+		}
+		b.answerCallback(ctx, query.ID, "⚠️ Профиль не найден, опишите заново через /threatmodel.", true)
+		return
+	}
+
+	candidates, byKey, candidatesErr := b.chainCandidates(ctx, chatID, topicID)
+	switch decideChainsCandidatesOutcome(candidatesErr, len(candidates)) {
+	case actionChainsDataError:
+		b.logger.Error("gathering attack chain candidates", "chat_id", chatID, "error", candidatesErr)
+		b.answerCallback(ctx, query.ID, "⚠️ Не удалось собрать данные для анализа.", true)
+		return
+	case actionChainsEmptyData:
+		b.answerCallback(ctx, query.ID, "", false)
+		b.editMenu(ctx, chatID, messageID, threatModelChainsEmptyDataText,
+			tu.InlineKeyboard(tu.InlineKeyboardRow(tu.InlineKeyboardButton("❌ Закрыть").WithCallbackData(cbThreatModelClose))))
+		return
+	}
+
+	b.answerCallback(ctx, query.ID, "", false)
+	b.editMenu(ctx, chatID, messageID, threatModelChainsGeneratingText, &telego.InlineKeyboardMarkup{InlineKeyboard: [][]telego.InlineKeyboardButton{}})
+
+	result, err := b.threatModel.GenerateChains(ctx, description, candidates)
+	if err != nil {
+		b.logger.Error("generating attack chains", "chat_id", chatID, "error", err)
+		b.editMenu(ctx, chatID, messageID, "⚠️ Не удалось проанализировать цепочки. Попробуйте позже: /threatmodel.", nil)
+		return
+	}
+
+	text, kb := renderChainResult(result, byKey)
+	b.editMenu(ctx, chatID, messageID, text, kb)
+}
+
+// chainsAction is what generateAttackChains should do next, given the
+// result of one data-gathering step — split out as small pure functions
+// below (mirroring decideThreatModelAction's established role for
+// handleThreatModel) purely so the branching itself is unit-testable
+// without a live telego.Bot, which the handler unavoidably needs for its
+// actual SendMessage/EditMessageText/AnswerCallbackQuery calls (b.tg is a
+// concrete *telego.Bot, not an interface — see internal/bot/bot.go — so
+// nothing in this package can substitute a fake for it without a much
+// larger refactor than a coverage-gap fix warrants).
+type chainsAction int
+
+const (
+	actionChainsProceed chainsAction = iota
+	actionChainsNoProfile
+	actionChainsDataError
+	actionChainsEmptyData
+)
+
+// decideChainsProfileOutcome is generateAttackChains' first branch: no
+// saved profile, or a lookup error, means there's nothing to analyze.
+func decideChainsProfileOutcome(profileOK bool, err error) chainsAction {
+	if err != nil || !profileOK {
+		return actionChainsNoProfile
+	}
+	return actionChainsProceed
+}
+
+// decideChainsCandidatesOutcome is generateAttackChains' second branch: a
+// gathering error stops with an alert; zero candidates stops with a
+// distinct "nothing to analyze" message (threatModelChainsEmptyDataText)
+// without ever calling the LLM — kept separate from a gathering error
+// because they mean very different things to the person reading them.
+func decideChainsCandidatesOutcome(err error, candidateCount int) chainsAction {
+	switch {
+	case err != nil:
+		return actionChainsDataError
+	case candidateCount == 0:
+		return actionChainsEmptyData
+	default:
+		return actionChainsProceed
+	}
+}
+
+// chainCandidates gathers chatID/topicID's currently-matched vulnerabilities
+// (the same set scopeSearchKeywords + SearchVulnerabilities produce for
+// /lookback) as threatmodel.ChainCandidate values ready for GenerateChains,
+// plus a GroupKey-keyed lookup of the full models.LookbackResult so
+// renderChainResult can show a title/link for whichever ones GenerateChains
+// says form a chain. Capped to maxChainCandidatesFromScope, keeping the
+// newest matches (SearchVulnerabilities' own order).
+func (b *Bot) chainCandidates(ctx context.Context, chatID int64, topicID int) ([]threatmodel.ChainCandidate, map[string]models.LookbackResult, error) {
+	keywords, err := b.scopeSearchKeywords(ctx, chatID, topicID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(keywords) == 0 {
+		return nil, nil, nil
+	}
+
+	results, err := b.store.SearchVulnerabilities(ctx, chatID, topicID, keywords)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(results) > maxChainCandidatesFromScope {
+		results = results[:maxChainCandidatesFromScope]
+	}
+
+	candidates := make([]threatmodel.ChainCandidate, len(results))
+	byKey := make(map[string]models.LookbackResult, len(results))
+	for i, r := range results {
+		candidates[i] = threatmodel.ChainCandidate{GroupKey: r.GroupKey, Title: r.Title, Description: r.Description}
+		byKey[r.GroupKey] = r
+	}
+	return candidates, byKey, nil
+}
+
+// Per-field caps applied to a single Chain before rendering. GenerateChains
+// enforces count limits (threatmodel.maxChainsPerResult/maxKeysPerChain)
+// but not per-field text length — the LLM has no enforced cap on how long
+// Title/Summary/Impact prose is. Truncating each field here, before
+// HTML-escaping, matches every other truncate() call site in this
+// codebase (chainMemberLine below, lookbackLine, digestLine): never
+// truncate an already-assembled HTML string, which risks cutting a tag in
+// half — see renderChainResult's doc comment for why that matters.
+const (
+	maxChainTitleRunes   = 100
+	maxChainSummaryRunes = 400
+	maxChainImpactRunes  = 200
+)
+
+// maxLinkedURLRunes bounds how long a vulnerability's URL may be before
+// chainMemberLine stops treating it as a link at all, falling back to
+// plain text. A pathologically long URL would otherwise dominate a chain
+// block's rendered size on its own; truncating a URL for display would
+// just produce a shorter but equally non-clickable link, which is no
+// better than omitting it — so this caps whether to link, not the URL
+// string's content.
+const maxLinkedURLRunes = 200
+
+// maxChainMessageRunes caps the rendered chains message, leaving headroom
+// under Telegram's ~4096-character message limit even after HTML-escaping
+// inflates a few characters (<, >, &) into multi-character entities.
+// Enforced structurally, never by truncating assembled HTML: whole chains
+// are included only while the running total still fits (renderChainResult),
+// and within a chain, whole member lines are included only while the
+// block still fits (renderChainBlock) — degrading to "fewer chains/members
+// shown" under a pathological input, never to a cut-off <a href="...> mid-
+// tag that would make Telegram's HTML parse mode reject the whole message.
+const maxChainMessageRunes = 3500
+
+// renderChainResult renders GenerateChains's output as (text, keyboard).
+// Each chain lists its constituent vulnerabilities as links back to their
+// source entry (byKey — see chainCandidates), so the chain's claim is
+// always traceable to the actual matched vulnerabilities it's built from,
+// never just LLM prose with nothing to check it against.
+func renderChainResult(result *threatmodel.ChainResult, byKey map[string]models.LookbackResult) (string, *telego.InlineKeyboardMarkup) {
+	closeKb := tu.InlineKeyboard(tu.InlineKeyboardRow(tu.InlineKeyboardButton("❌ Закрыть").WithCallbackData(cbThreatModelClose)))
+
+	if len(result.Chains) == 0 {
+		return threatModelChainsNoneFoundText, closeKb
+	}
+
+	var sb strings.Builder
+	runeLen := 0
+	shown := 0
+	for _, chain := range result.Chains {
+		block := renderChainBlock(shown+1, chain, byKey)
+		sep := ""
+		if shown > 0 {
+			sep = "\n\n"
+		}
+		add := len([]rune(sep)) + len([]rune(block))
+		if shown > 0 && runeLen+add > maxChainMessageRunes {
+			// A whole chain is dropped, never partially rendered — every
+			// chain already appended stays complete, well-formed HTML.
+			continue
+		}
+		sb.WriteString(sep)
+		sb.WriteString(block)
+		runeLen += add
+		shown++
+	}
+
+	return sb.String(), closeKb
+}
+
+// renderChainBlock renders a single chain as one self-contained,
+// well-formed HTML block. Member lines (each independently well-formed —
+// see chainMemberLine) are appended one at a time and stop once the block
+// would exceed maxChainMessageRunes on its own, so even a pathological
+// chain (many members, each with a long title/URL) degrades to "fewer
+// members shown," never to a truncated tag.
+func renderChainBlock(index int, chain threatmodel.Chain, byKey map[string]models.LookbackResult) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "🔗 <b>Цепочка %d: %s</b>\n%s", index,
+		html.EscapeString(truncate(chain.Title, maxChainTitleRunes)),
+		html.EscapeString(truncate(chain.Summary, maxChainSummaryRunes)))
+	if chain.Impact != "" {
+		fmt.Fprintf(&sb, "\n<b>Итог:</b> %s", html.EscapeString(truncate(chain.Impact, maxChainImpactRunes)))
+	}
+	sb.WriteString("\nСостоит из:\n")
+
+	shownMembers := 0
+	for _, key := range chain.VulnerabilityKeys {
+		line := chainMemberLine(key, byKey[key])
+		if shownMembers > 0 && len([]rune(sb.String()))+len([]rune(line)) > maxChainMessageRunes {
+			break
+		}
+		sb.WriteString(line)
+		shownMembers++
+	}
+	return sb.String()
+}
+
+// chainMemberLine renders one constituent vulnerability of a chain,
+// linking back to it and marking blacklisted/notified status exactly like
+// lookbackLine does — a blacklisted match reaching a chain (chainCandidates
+// doesn't filter blacklisted vulnerabilities out, matching /lookback's own
+// "show it, marked, don't hide it" behavior) would otherwise look
+// identical to a normal one. r missing from byKey (which shouldn't happen
+// — VulnerabilityKeys is validated against the same candidate set byKey
+// was built from — but isn't provably impossible if storage state changed
+// between the two lookups) falls back to showing the bare group key.
+func chainMemberLine(groupKey string, r models.LookbackResult) string {
+	id := html.EscapeString(groupKey)
+	if r.Title == "" {
+		return fmt.Sprintf("• %s\n", id)
+	}
+
+	marker := "•"
+	switch {
+	case r.Blacklisted:
+		marker = "🚫"
+	case r.Notified:
+		marker = "🔔"
+	}
+
+	title := html.EscapeString(truncate(r.Title, 80))
+	if r.URL != "" && len([]rune(r.URL)) <= maxLinkedURLRunes {
+		return fmt.Sprintf("%s <a href=\"%s\">%s</a> — %s\n", marker, html.EscapeString(r.URL), id, title)
+	}
+	return fmt.Sprintf("%s %s — %s\n", marker, id, title)
 }
 
 func (b *Bot) confirmThreatModelKeywords(ctx context.Context, query telego.CallbackQuery, chatID int64, topicID, messageID int) {

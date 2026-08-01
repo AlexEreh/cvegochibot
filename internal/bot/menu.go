@@ -67,6 +67,14 @@ func (b *Bot) mainMenuView(ctx context.Context, chatID int64, topicID int) (stri
 	if err != nil {
 		return "", nil, err
 	}
+	instantDisabled, err := b.store.GetScopeInstantDisabled(ctx, chatID, topicID)
+	if err != nil {
+		return "", nil, err
+	}
+	digestEnabled, digestLevel, err := b.store.GetScopeDigestSeverity(ctx, chatID, topicID)
+	if err != nil {
+		return "", nil, err
+	}
 	blocks, err := b.store.ListBlocks(ctx, chatID, topicID)
 	if err != nil {
 		return "", nil, err
@@ -76,13 +84,13 @@ func (b *Bot) mainMenuView(ctx context.Context, chatID int64, topicID int) (stri
 		return "", nil, err
 	}
 
-	text := fmt.Sprintf("⚙️ <b>Настройки этого чата%s</b>\n\nКлючевых слов: %d\nИсточников включено: %d из %d\nПорог серьёзности: %s\nБлоков: %d\nЧёрный список: %d",
-		topicSuffix(topicID), len(keywords), len(enabled), len(b.registry.Names()), severity.String(), len(blocks), len(blacklist))
+	text := fmt.Sprintf("⚙️ <b>Настройки этого чата%s</b>\n\nКлючевых слов: %d\nИсточников включено: %d из %d\nПорог серьёзности: %s (дайджест: %s)\nБлоков: %d\nЧёрный список: %d",
+		topicSuffix(topicID), len(keywords), len(enabled), len(b.registry.Names()), instantLabel(instantDisabled, severity), digestLabel(digestEnabled, digestLevel), len(blocks), len(blacklist))
 
 	kb := tu.InlineKeyboard(
 		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("🔑 Ключевые слова (%d)", len(keywords))).WithCallbackData(cbKeywords)),
 		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("🗂 Источники (%d/%d)", len(enabled), len(b.registry.Names()))).WithCallbackData(cbSources)),
-		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("⚠️ Порог серьёзности: %s", severity.String())).WithCallbackData(cbSeverity)),
+		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("⚠️ Порог: %s · 📋 %s", instantLabel(instantDisabled, severity), digestLabel(digestEnabled, digestLevel))).WithCallbackData(cbSeverity)),
 		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("🎯 Блоки (%d)", len(blocks))).WithCallbackData(cbBlocks)),
 		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("🚫 Чёрный список (%d)", len(blacklist))).WithCallbackData(cbBlacklist)),
 		tu.InlineKeyboardRow(tu.InlineKeyboardButton("✖ Закрыть").WithCallbackData(cbClose)),
@@ -223,6 +231,24 @@ func (b *Bot) handleCallbackQuery(ctx *th.Context, query telego.CallbackQuery) e
 		}
 		b.setSeverityLevel(ctx, query, chatID, topicID, messageID, strings.TrimPrefix(data, cbSeveritySet))
 
+	case data == cbSeverityInstantOff:
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		b.setSeverityInstantOff(ctx, query, chatID, topicID, messageID)
+
+	case data == cbSeverityDigestOff:
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		b.setSeverityDigestOff(ctx, query, chatID, topicID, messageID)
+
+	case strings.HasPrefix(data, cbSeverityDigestSet):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		b.setSeverityDigestLevel(ctx, query, chatID, topicID, messageID, strings.TrimPrefix(data, cbSeverityDigestSet))
+
 	case data == cbBlocks:
 		b.showBlocksMenu(ctx, query, chatID, topicID, messageID)
 
@@ -262,6 +288,36 @@ func (b *Bot) handleCallbackQuery(ctx *th.Context, query telego.CallbackQuery) e
 			b.answerCallback(ctx, query.ID, "", false)
 		}
 
+	case strings.HasPrefix(data, cbBlockInstantOff):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		if idx, ok := parseIntSuffix(strings.TrimPrefix(data, cbBlockInstantOff)); ok {
+			b.setBlockInstantOffByIndex(ctx, query, chatID, topicID, messageID, idx)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	case strings.HasPrefix(data, cbBlockDigestOff):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		if idx, ok := parseIntSuffix(strings.TrimPrefix(data, cbBlockDigestOff)); ok {
+			b.setBlockDigestOffByIndex(ctx, query, chatID, topicID, messageID, idx)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	case strings.HasPrefix(data, cbBlockDigestSet):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		if blockIdx, level, ok := parseIntPair(strings.TrimPrefix(data, cbBlockDigestSet)); ok {
+			b.setBlockDigestSeverityByIndex(ctx, query, chatID, topicID, messageID, blockIdx, level)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
 	case strings.HasPrefix(data, cbBlockDel):
 		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
 			return nil
@@ -275,6 +331,37 @@ func (b *Bot) handleCallbackQuery(ctx *th.Context, query telego.CallbackQuery) e
 	case strings.HasPrefix(data, cbBlockView):
 		if idx, ok := parseIntSuffix(strings.TrimPrefix(data, cbBlockView)); ok {
 			b.showBlockDetail(ctx, query, chatID, topicID, messageID, idx)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	// cbBlockBlAdd and cbBlockBlDel are checked before cbBlockBl, since
+	// cbBlockBl ("s:blk:bl:") is a literal string prefix of both — the more
+	// specific callback_data must win, or a tap on "Add"/a delete button
+	// would be swallowed by the shorter "view this block's blacklist" case.
+	case strings.HasPrefix(data, cbBlockBlAdd):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		if idx, ok := parseIntSuffix(strings.TrimPrefix(data, cbBlockBlAdd)); ok {
+			b.startBlockBlacklistAdd(ctx, query, chatID, topicID, messageID, idx)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	case strings.HasPrefix(data, cbBlockBlDel):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		if blockIdx, termIdx, ok := parseIntPair(strings.TrimPrefix(data, cbBlockBlDel)); ok {
+			b.deleteBlockBlacklistByIndex(ctx, query, chatID, topicID, messageID, blockIdx, termIdx)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	case strings.HasPrefix(data, cbBlockBl):
+		if idx, ok := parseIntSuffix(strings.TrimPrefix(data, cbBlockBl)); ok {
+			b.showBlockBlacklistMenu(ctx, query, chatID, topicID, messageID, idx)
 		} else {
 			b.answerCallback(ctx, query.ID, "", false)
 		}
@@ -470,10 +557,14 @@ func (b *Bot) guardAdminCallback(ctx context.Context, query telego.CallbackQuery
 	return true
 }
 
-// handlePendingText captures a plain-text message as input for a pending
-// action started via the settings menu or /threatmodel. Messages from
-// users/scopes with no pending action are ignored silently.
-func (b *Bot) handlePendingText(ctx *th.Context, m telego.Message) error {
+// handlePendingMessage captures a message (text or, for pendingImportSettings,
+// a document) as input for a pending action started via the settings menu,
+// /threatmodel, or /import. Messages from users/scopes with no pending
+// action are ignored silently. Not text-only (despite most pending kinds
+// expecting text) because /import needs to capture an uploaded document
+// through the exact same "prompt, then consume the next message" flow —
+// see registerHandlers' predicate for this handler.
+func (b *Bot) handlePendingMessage(ctx *th.Context, m telego.Message) error {
 	userID := userIDOf(m)
 	if userID == 0 {
 		return nil
@@ -496,6 +587,10 @@ func (b *Bot) handlePendingText(ctx *th.Context, m telego.Message) error {
 		b.handlePendingBlockKeyword(ctx, m, key, state.blockIndex)
 	case pendingBlacklistAdd:
 		b.handlePendingBlacklistAdd(ctx, m, key)
+	case pendingBlockBlacklistAdd:
+		b.handlePendingBlockBlacklistAdd(ctx, m, key, state.blockIndex)
+	case pendingImportSettings:
+		b.handlePendingImportSettings(ctx, m, key)
 	}
 	return nil
 }

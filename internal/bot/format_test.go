@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -141,6 +142,117 @@ func TestFormatVulnerabilityOmitsCrossReferencesWhenNoneOtherThanSelf(t *testing
 	got := formatVulnerability(models.MatchResult{Keyword: "nginx"}, v, related)
 	if strings.Contains(got, "Также упоминается в:") {
 		t.Error("should not render a cross-reference section when the only related entry is the vulnerability's own source")
+	}
+}
+
+func TestChunkDigestEntriesRespectsChunkSize(t *testing.T) {
+	entries := make([]models.DigestEntry, digestChunkSize+5)
+	for i := range entries {
+		entries[i] = models.DigestEntry{GroupKey: fmt.Sprintf("CVE-2024-%04d", i)}
+	}
+
+	chunks := chunkDigestEntries(entries)
+
+	if len(chunks) != 2 {
+		t.Fatalf("got %d chunks, want 2", len(chunks))
+	}
+	if len(chunks[0]) != digestChunkSize {
+		t.Errorf("first chunk has %d entries, want %d", len(chunks[0]), digestChunkSize)
+	}
+	if len(chunks[1]) != 5 {
+		t.Errorf("second chunk has %d entries, want 5", len(chunks[1]))
+	}
+	if chunks[0][0].GroupKey != "CVE-2024-0000" || chunks[1][len(chunks[1])-1].GroupKey != fmt.Sprintf("CVE-2024-%04d", len(entries)-1) {
+		t.Error("chunking should preserve order")
+	}
+}
+
+// TestChunkDigestEntriesExactlyOneChunkSizeStaysSingleChunk is the
+// boundary case TestChunkDigestEntriesRespectsChunkSize doesn't cover:
+// exactly digestChunkSize entries (not one more, not one fewer) must
+// produce a single full chunk, not an extra near-empty second page — an
+// off-by-one in the loop's `<` vs `<=` would only show up right at this
+// boundary.
+func TestChunkDigestEntriesExactlyOneChunkSizeStaysSingleChunk(t *testing.T) {
+	entries := make([]models.DigestEntry, digestChunkSize)
+	for i := range entries {
+		entries[i] = models.DigestEntry{GroupKey: fmt.Sprintf("CVE-2024-%04d", i)}
+	}
+
+	chunks := chunkDigestEntries(entries)
+
+	if len(chunks) != 1 {
+		t.Fatalf("got %d chunks for exactly %d entries, want 1", len(chunks), digestChunkSize)
+	}
+	if len(chunks[0]) != digestChunkSize {
+		t.Errorf("chunk has %d entries, want %d", len(chunks[0]), digestChunkSize)
+	}
+}
+
+func TestChunkDigestEntriesSingleChunkWhenSmall(t *testing.T) {
+	entries := []models.DigestEntry{{GroupKey: "CVE-2024-0001"}}
+	chunks := chunkDigestEntries(entries)
+	if len(chunks) != 1 || len(chunks[0]) != 1 {
+		t.Fatalf("got %v, want a single chunk with one entry", chunks)
+	}
+}
+
+func TestFormatDigestShowsTotalCountAndPageIndicator(t *testing.T) {
+	chunk := []models.DigestEntry{{GroupKey: "CVE-2024-0001", Title: "nginx issue", Sources: []string{"nvd"}}}
+
+	text := formatDigest(chunk, 2, 3, 45)
+
+	if !strings.Contains(text, "<b>45</b>") {
+		t.Errorf("text = %q, want the total count (45), not the per-chunk count", text)
+	}
+	if !strings.Contains(text, "стр. 2 из 3") {
+		t.Errorf("text = %q, want a page indicator when there's more than one chunk", text)
+	}
+}
+
+func TestFormatDigestOmitsPageIndicatorForSingleChunk(t *testing.T) {
+	chunk := []models.DigestEntry{{GroupKey: "CVE-2024-0001"}}
+	text := formatDigest(chunk, 1, 1, 1)
+	if strings.Contains(text, "стр.") {
+		t.Errorf("text = %q, did not expect a page indicator for a single-chunk digest", text)
+	}
+}
+
+func TestDigestLineShowsBlockWhenPresent(t *testing.T) {
+	got := digestLine(models.DigestEntry{
+		GroupKey: "CVE-2024-0001", Title: "nginx issue", Block: "critical-only", Keyword: "nginx", Sources: []string{"nvd"},
+	})
+	if !strings.Contains(got, "блок: <code>critical-only</code>") {
+		t.Errorf("digestLine() = %q, want the block name shown", got)
+	}
+}
+
+func TestDigestLineOmitsBlockForDefaultSetMatch(t *testing.T) {
+	got := digestLine(models.DigestEntry{GroupKey: "CVE-2024-0001", Title: "nginx issue", Keyword: "nginx"})
+	if strings.Contains(got, "блок:") {
+		t.Errorf("digestLine() = %q, did not expect a block label for a default-set match", got)
+	}
+}
+
+func TestDigestLineEscapesHTMLAndLinksWhenURLPresent(t *testing.T) {
+	got := digestLine(models.DigestEntry{
+		GroupKey: "CVE-2024-0001", Title: "<b>evil</b>", URL: "https://example.com/\"quote", Sources: []string{"nvd", "fstec"},
+	})
+	if strings.Contains(got, "<b>evil</b>") {
+		t.Error("digestLine must escape HTML from untrusted title/URL fields")
+	}
+	if !strings.HasPrefix(got, "🔹 <a href=\"") {
+		t.Errorf("expected an HTML link when URL is present, got %q", got)
+	}
+	if !strings.Contains(got, "NVD, БДУ ФСТЭК") {
+		t.Errorf("expected human-readable sources list in output, got %q", got)
+	}
+}
+
+func TestDigestLineNoLinkWhenURLMissing(t *testing.T) {
+	got := digestLine(models.DigestEntry{GroupKey: "CVE-2024-0002", Title: "no url"})
+	if strings.Contains(got, "<a href") {
+		t.Errorf("did not expect a link when URL is empty, got %q", got)
 	}
 }
 
