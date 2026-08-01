@@ -6,6 +6,7 @@ import (
 	"html"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/mymmrac/telego"
 	th "github.com/mymmrac/telego/telegohandler"
@@ -18,19 +19,25 @@ type commandDescription struct {
 }
 
 // commandDescriptions lists every user-facing command, in the order shown
-// by /help and registered with Telegram's command menu.
+// by /help and registered with Telegram's command menu. Every mutating
+// action (adding/removing a keyword, source, block, blacklist term, or
+// changing the severity threshold) is button-only, via /settings — see
+// menu.go, blocks.go, blacklist.go — so there is no text-command
+// equivalent to list here; a command exists only where it does something
+// /settings doesn't (start/help/status/lookback/threatmodel) or as a
+// read-only view of what /settings also shows.
 var commandDescriptions = []commandDescription{
 	{"start", "Начало работы с ботом"},
 	{"help", "Список команд"},
 	{"keywords", "Показать ключевые слова этого чата/топика"},
-	{"addkeyword", "Добавить ключевые слова, напр. /addkeyword nginx iptables nft"},
-	{"delkeyword", "Удалить ключевые слова"},
 	{"sources", "Показать доступные и включённые базы уязвимостей"},
-	{"addsource", "Включить базу уязвимостей, напр. /addsource nvd"},
-	{"delsource", "Отключить базу уязвимостей"},
 	{"status", "Текущая конфигурация этого чата/топика"},
 	{"settings", "Настройки кнопками"},
 	{"lookback", "Найти все известные уязвимости по текущим ключевым словам"},
+	{"threatmodel", "Сгенерировать модель нарушителя/угроз и ключевые слова по описанию инфраструктуры"},
+	{"severity", "Показать текущий порог серьёзности (CVSS/severity) для уведомлений"},
+	{"blocks", "Показать блоки — независимые наборы ключевых слов со своим порогом"},
+	{"blacklist", "Показать чёрный список слов/фраз"},
 }
 
 func (b *Bot) registerHandlers() {
@@ -39,14 +46,14 @@ func (b *Bot) registerHandlers() {
 	g.HandleMessage(b.handleStart, b.commandFor("start"))
 	g.HandleMessage(b.handleHelp, b.commandFor("help"))
 	g.HandleMessage(b.handleListKeywords, b.commandFor("keywords"))
-	g.HandleMessage(b.handleAddKeyword, b.commandFor("addkeyword"))
-	g.HandleMessage(b.handleDelKeyword, b.commandFor("delkeyword"))
 	g.HandleMessage(b.handleListSources, b.commandFor("sources"))
-	g.HandleMessage(b.handleAddSource, b.commandFor("addsource"))
-	g.HandleMessage(b.handleDelSource, b.commandFor("delsource"))
 	g.HandleMessage(b.handleStatus, b.commandFor("status"))
 	g.HandleMessage(b.handleSettings, b.commandFor("settings"))
 	g.HandleMessage(b.handleLookback, b.commandFor("lookback"))
+	g.HandleMessage(b.handleThreatModel, b.commandFor("threatmodel"))
+	g.HandleMessage(b.handleSeverity, b.commandFor("severity"))
+	g.HandleMessage(b.handleListBlocks, b.commandFor("blocks"))
+	g.HandleMessage(b.handleListBlacklist, b.commandFor("blacklist"))
 	g.HandleMessage(b.handleUnknownCommand, th.AnyCommandToMe(b.username))
 	g.HandleMessage(b.handlePendingText, th.And(th.AnyMessageWithText(), th.Not(th.AnyCommand())))
 
@@ -191,11 +198,6 @@ func (b *Bot) addKeywords(ctx context.Context, chatID int64, topicID int, words 
 	return added
 }
 
-func commandArgs(text string) []string {
-	_, _, payload := tu.ParseCommandPayload(text)
-	return strings.Fields(payload)
-}
-
 func (b *Bot) handleStart(ctx *th.Context, m telego.Message) error {
 	b.reply(ctx, m, "👋 Я слежу за появлением новых уязвимостей по ключевым словам (nginx, iptables, nft и т.д.) в CVE (NVD) и БДУ ФСТЭК.\n\n"+helpText())
 	return nil
@@ -206,13 +208,23 @@ func (b *Bot) handleHelp(ctx *th.Context, m telego.Message) error {
 	return nil
 }
 
+// helpText is hand-written rather than generated from commandDescriptions
+// (which still separately backs Telegram's own "/" autocomplete menu via
+// SetCommands) — /help stays deliberately short and points at /settings as
+// the one way to configure keywords/sources/severity/blocks/blacklist,
+// rather than walking through every read-only command one by one.
 func helpText() string {
-	var sb strings.Builder
-	sb.WriteString("Настройки хранятся отдельно для каждого чата и, если в чате включены темы (топики), отдельно для каждой темы.\n\nКоманды:\n")
-	for _, c := range commandDescriptions {
-		fmt.Fprintf(&sb, "/%s — %s\n", c.name, c.description)
-	}
-	return sb.String()
+	return "Настройки хранятся отдельно для каждого чата и, если в чате включены темы (топики), отдельно для каждой темы.\n\n" +
+		"⚙️ Ключевые слова, источники, порог серьёзности, блоки и чёрный список настраиваются кнопками — /settings.\n\n" +
+		"Другие команды:\n" +
+		"/keywords — ключевые слова этого чата/темы\n" +
+		"/sources — источники и статус их опроса\n" +
+		"/severity — текущий порог серьёзности\n" +
+		"/blocks — список блоков\n" +
+		"/blacklist — чёрный список слов/фраз\n" +
+		"/status — вся текущая конфигурация\n" +
+		"/lookback — найти все уязвимости по текущим ключевым словам\n" +
+		"/threatmodel — модель нарушителя/угроз и ключевые слова по описанию инфраструктуры\n"
 }
 
 func (b *Bot) handleListKeywords(ctx *th.Context, m telego.Message) error {
@@ -224,77 +236,10 @@ func (b *Bot) handleListKeywords(ctx *th.Context, m telego.Message) error {
 		return nil
 	}
 	if len(keywords) == 0 {
-		b.reply(ctx, m, "Ключевые слова не настроены. Добавьте их: /addkeyword nginx iptables nft")
+		b.reply(ctx, m, "Ключевые слова не настроены. Добавьте их через /settings.")
 		return nil
 	}
 	b.reply(ctx, m, "Ключевые слова:\n"+bulletList(keywords))
-	return nil
-}
-
-func (b *Bot) handleAddKeyword(ctx *th.Context, m telego.Message) error {
-	if !b.guardAdmin(ctx, m) {
-		return nil
-	}
-
-	words := normalizeWords(commandArgs(m.Text))
-	if len(words) == 0 {
-		b.reply(ctx, m, "Использование: /addkeyword <слово> [слово2 ...]\nНапример: /addkeyword nginx iptables nft")
-		return nil
-	}
-
-	chatID, topicID := m.Chat.ID, topicIDOf(m)
-
-	added := b.addKeywords(ctx, chatID, topicID, words)
-	if len(added) == 0 {
-		b.reply(ctx, m, "⚠️ Не удалось добавить ключевые слова.")
-		return nil
-	}
-
-	b.reply(ctx, m, "✅ Добавлены ключевые слова:\n"+bulletList(added))
-	return nil
-}
-
-func (b *Bot) handleDelKeyword(ctx *th.Context, m telego.Message) error {
-	if !b.guardAdmin(ctx, m) {
-		return nil
-	}
-
-	words := normalizeWords(commandArgs(m.Text))
-	if len(words) == 0 {
-		b.reply(ctx, m, "Использование: /delkeyword <слово> [слово2 ...]")
-		return nil
-	}
-
-	chatID, topicID := m.Chat.ID, topicIDOf(m)
-
-	var removed, missing []string
-	for _, w := range words {
-		ok, err := b.store.RemoveKeyword(ctx, chatID, topicID, w)
-		if err != nil {
-			b.logger.Error("removing keyword", "chat_id", chatID, "keyword", w, "error", err)
-			continue
-		}
-		if ok {
-			removed = append(removed, w)
-		} else {
-			missing = append(missing, w)
-		}
-	}
-
-	var sb strings.Builder
-	if len(removed) > 0 {
-		sb.WriteString("✅ Удалены ключевые слова:\n" + bulletList(removed))
-	}
-	if len(missing) > 0 {
-		if sb.Len() > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString("Не найдены: " + escapeJoin(missing))
-	}
-	if sb.Len() == 0 {
-		sb.WriteString("Ничего не удалено.")
-	}
-	b.reply(ctx, m, sb.String())
 	return nil
 }
 
@@ -321,93 +266,10 @@ func (b *Bot) handleListSources(ctx *th.Context, m telego.Message) error {
 		if _, ok := enabledSet[n]; ok {
 			mark = "✅"
 		}
-		fmt.Fprintf(&sb, "%s %s\n", mark, n)
+		fmt.Fprintf(&sb, "%s %s (%s)\n", mark, displaySourceName(n), n)
 	}
-	sb.WriteString("\nВключить: /addsource <имя>\nОтключить: /delsource <имя>")
-	b.reply(ctx, m, sb.String())
-	return nil
-}
-
-func (b *Bot) handleAddSource(ctx *th.Context, m telego.Message) error {
-	if !b.guardAdmin(ctx, m) {
-		return nil
-	}
-
-	names := normalizeWords(commandArgs(m.Text))
-	if len(names) == 0 {
-		b.reply(ctx, m, "Использование: /addsource <имя> [имя2 ...]\nДоступные источники: "+escapeJoin(b.registry.Names()))
-		return nil
-	}
-
-	chatID, topicID := m.Chat.ID, topicIDOf(m)
-
-	var added, unknown []string
-	for _, n := range names {
-		if _, ok := b.registry.Get(n); !ok {
-			unknown = append(unknown, n)
-			continue
-		}
-		if err := b.store.AddSource(ctx, chatID, topicID, n); err != nil {
-			b.logger.Error("adding source", "chat_id", chatID, "source", n, "error", err)
-			continue
-		}
-		added = append(added, n)
-	}
-
-	var sb strings.Builder
-	if len(added) > 0 {
-		sb.WriteString("✅ Включены источники:\n" + bulletList(added))
-	}
-	if len(unknown) > 0 {
-		if sb.Len() > 0 {
-			sb.WriteString("\n")
-		}
-		fmt.Fprintf(&sb, "Неизвестные источники: %s\nДоступны: %s", escapeJoin(unknown), escapeJoin(b.registry.Names()))
-	}
-	b.reply(ctx, m, sb.String())
-	return nil
-}
-
-func (b *Bot) handleDelSource(ctx *th.Context, m telego.Message) error {
-	if !b.guardAdmin(ctx, m) {
-		return nil
-	}
-
-	names := normalizeWords(commandArgs(m.Text))
-	if len(names) == 0 {
-		b.reply(ctx, m, "Использование: /delsource <имя> [имя2 ...]")
-		return nil
-	}
-
-	chatID, topicID := m.Chat.ID, topicIDOf(m)
-
-	var removed, missing []string
-	for _, n := range names {
-		ok, err := b.store.RemoveSource(ctx, chatID, topicID, n)
-		if err != nil {
-			b.logger.Error("removing source", "chat_id", chatID, "source", n, "error", err)
-			continue
-		}
-		if ok {
-			removed = append(removed, n)
-		} else {
-			missing = append(missing, n)
-		}
-	}
-
-	var sb strings.Builder
-	if len(removed) > 0 {
-		sb.WriteString("✅ Отключены источники:\n" + bulletList(removed))
-	}
-	if len(missing) > 0 {
-		if sb.Len() > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString("Не были включены: " + escapeJoin(missing))
-	}
-	if sb.Len() == 0 {
-		sb.WriteString("Ничего не отключено.")
-	}
+	sb.WriteString("\nСтатус опроса:\n" + b.providerStatusLines(ctx, names))
+	sb.WriteString("\n\nВключить/отключить — через /settings.")
 	b.reply(ctx, m, sb.String())
 	return nil
 }
@@ -427,6 +289,24 @@ func (b *Bot) handleStatus(ctx *th.Context, m telego.Message) error {
 		b.reply(ctx, m, "⚠️ Не удалось получить конфигурацию.")
 		return nil
 	}
+	severity, err := b.store.GetScopeSeverity(ctx, chatID, topicID)
+	if err != nil {
+		b.logger.Error("reading scope severity", "chat_id", chatID, "error", err)
+		b.reply(ctx, m, "⚠️ Не удалось получить конфигурацию.")
+		return nil
+	}
+	blocks, err := b.store.ListBlocks(ctx, chatID, topicID)
+	if err != nil {
+		b.logger.Error("listing blocks", "chat_id", chatID, "error", err)
+		b.reply(ctx, m, "⚠️ Не удалось получить конфигурацию.")
+		return nil
+	}
+	blacklist, err := b.store.ListBlacklist(ctx, chatID, topicID)
+	if err != nil {
+		b.logger.Error("listing blacklist", "chat_id", chatID, "error", err)
+		b.reply(ctx, m, "⚠️ Не удалось получить конфигурацию.")
+		return nil
+	}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Chat ID: <code>%d</code>\n", chatID)
@@ -443,7 +323,18 @@ func (b *Bot) handleStatus(ctx *th.Context, m telego.Message) error {
 	if len(enabled) == 0 {
 		sb.WriteString("нет")
 	} else {
-		sb.WriteString(escapeJoin(enabled))
+		sb.WriteString(escapeJoin(displaySourceNames(enabled)))
+	}
+	fmt.Fprintf(&sb, "\nПорог серьёзности: %s", html.EscapeString(severity.String()))
+	if len(blocks) == 0 {
+		sb.WriteString("\nБлоки: нет")
+	} else {
+		sb.WriteString("\n\n" + blocksListText(blocks))
+	}
+	if len(blacklist) == 0 {
+		sb.WriteString("\n\nЧёрный список: нет")
+	} else {
+		sb.WriteString("\n\nЧёрный список:\n" + bulletList(blacklist))
 	}
 	b.reply(ctx, m, sb.String())
 	return nil
@@ -485,4 +376,50 @@ func escapeJoin(items []string) string {
 		escaped[i] = html.EscapeString(item)
 	}
 	return strings.Join(escaped, ", ")
+}
+
+// providerStatusLines renders one line per name showing when that provider
+// last completed a poll, so an operator can tell "hasn't run yet" apart
+// from "ran and found nothing" apart from a source that's silently and
+// permanently failing (e.g. FSTEC without its TLS root CA configured,
+// which fails every attempt with no user-visible symptom otherwise — see
+// README's "БДУ ФСТЭК и TLS" section). If a source's last run is far
+// enough in the past relative to how it fetches (a strictly-incremental
+// source going quiet, or a full-redownload source that's overdue), that's
+// visible here too.
+func (b *Bot) providerStatusLines(ctx context.Context, names []string) string {
+	var sb strings.Builder
+	for i, name := range names {
+		if i > 0 {
+			sb.WriteString("\n")
+		}
+		lastRun, ran, err := b.store.ProviderLastRun(ctx, name)
+		label := html.EscapeString(displaySourceName(name))
+		switch {
+		case err != nil:
+			fmt.Fprintf(&sb, "• %s — не удалось получить статус", label)
+		case !ran:
+			fmt.Fprintf(&sb, "• %s — ещё ни разу не опрошен", label)
+		default:
+			fmt.Fprintf(&sb, "• %s — опрошен %s", label, humanizeSince(lastRun))
+		}
+	}
+	return sb.String()
+}
+
+// humanizeSince renders how long ago t was, in Russian, coarsely (minutes
+// up to an hour, hours up to a day, days beyond that) — precision doesn't
+// matter here, only "did this run recently or is it stuck".
+func humanizeSince(t time.Time) string {
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "меньше минуты назад"
+	case d < time.Hour:
+		return fmt.Sprintf("%d мин. назад", int(d/time.Minute))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d ч. назад", int(d/time.Hour))
+	default:
+		return fmt.Sprintf("%d дн. назад", int(d/(24*time.Hour)))
+	}
 }

@@ -2,26 +2,44 @@ package bot
 
 import (
 	"context"
+	"log/slog"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alexereshkin/cvegochibot/internal/models"
 	"github.com/alexereshkin/cvegochibot/internal/sources"
 )
 
+// fakeBlock is one topic's in-memory stand-in for a models.Block row plus
+// its block_keywords.
+type fakeBlock struct {
+	keywords    []string
+	minSeverity models.SeverityLevel
+}
+
 // fakeStore is a minimal in-memory Store for testing menu rendering without
 // a real SQLite database.
 type fakeStore struct {
-	keywords      map[int]map[string]bool // topicID -> keyword -> present
-	sources       map[int]map[string]bool // topicID -> source -> enabled
-	searchResults []models.LookbackResult // canned response for SearchVulnerabilities
+	keywords       map[int]map[string]bool       // topicID -> keyword -> present
+	sources        map[int]map[string]bool       // topicID -> source -> enabled
+	searchResults  []models.LookbackResult       // canned response for SearchVulnerabilities
+	lastRun        map[string]time.Time          // source -> canned response for ProviderLastRun
+	threatProfiles map[int]string                // topicID -> saved description
+	severities     map[int]models.SeverityLevel  // topicID -> default-set threshold
+	blocks         map[int]map[string]*fakeBlock // topicID -> block name -> block
+	blacklist      map[int]map[string]bool       // topicID -> phrase -> present
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		keywords: make(map[int]map[string]bool),
-		sources:  make(map[int]map[string]bool),
+		keywords:       make(map[int]map[string]bool),
+		sources:        make(map[int]map[string]bool),
+		threatProfiles: make(map[int]string),
+		severities:     make(map[int]models.SeverityLevel),
+		blocks:         make(map[int]map[string]*fakeBlock),
+		blacklist:      make(map[int]map[string]bool),
 	}
 }
 
@@ -75,15 +93,149 @@ func (f *fakeStore) ListSources(_ context.Context, _ int64, topicID int) ([]stri
 	return out, nil
 }
 
-func (f *fakeStore) SearchVulnerabilities(_ context.Context, _ []string) ([]models.LookbackResult, error) {
+func (f *fakeStore) SearchVulnerabilities(_ context.Context, _ int64, _ int, _ []string) ([]models.LookbackResult, error) {
 	return f.searchResults, nil
+}
+
+func (f *fakeStore) AddBlacklist(_ context.Context, _ int64, topicID int, phrase string) error {
+	if f.blacklist[topicID] == nil {
+		f.blacklist[topicID] = make(map[string]bool)
+	}
+	f.blacklist[topicID][phrase] = true
+	return nil
+}
+
+func (f *fakeStore) RemoveBlacklist(_ context.Context, _ int64, topicID int, phrase string) (bool, error) {
+	if !f.blacklist[topicID][phrase] {
+		return false, nil
+	}
+	delete(f.blacklist[topicID], phrase)
+	return true, nil
+}
+
+func (f *fakeStore) ListBlacklist(_ context.Context, _ int64, topicID int) ([]string, error) {
+	out := make([]string, 0, len(f.blacklist[topicID]))
+	for p := range f.blacklist[topicID] {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (f *fakeStore) ProviderLastRun(_ context.Context, source string) (time.Time, bool, error) {
+	t, ok := f.lastRun[source]
+	return t, ok, nil
+}
+
+func (f *fakeStore) GetThreatProfile(_ context.Context, _ int64, topicID int) (string, bool, error) {
+	desc, ok := f.threatProfiles[topicID]
+	return desc, ok, nil
+}
+
+func (f *fakeStore) SetThreatProfile(_ context.Context, _ int64, topicID int, description string) error {
+	f.threatProfiles[topicID] = description
+	return nil
+}
+
+func (f *fakeStore) DeleteThreatProfile(_ context.Context, _ int64, topicID int) (bool, error) {
+	_, ok := f.threatProfiles[topicID]
+	delete(f.threatProfiles, topicID)
+	return ok, nil
+}
+
+func (f *fakeStore) GetScopeSeverity(_ context.Context, _ int64, topicID int) (models.SeverityLevel, error) {
+	return f.severities[topicID], nil
+}
+
+func (f *fakeStore) SetScopeSeverity(_ context.Context, _ int64, topicID int, level models.SeverityLevel) error {
+	f.severities[topicID] = level
+	return nil
+}
+
+func (f *fakeStore) AddBlock(_ context.Context, _ int64, topicID int, name string) error {
+	if f.blocks[topicID] == nil {
+		f.blocks[topicID] = make(map[string]*fakeBlock)
+	}
+	if _, exists := f.blocks[topicID][name]; exists {
+		return models.ErrBlockExists
+	}
+	f.blocks[topicID][name] = &fakeBlock{}
+	return nil
+}
+
+func (f *fakeStore) DeleteBlock(_ context.Context, _ int64, topicID int, name string) (bool, error) {
+	if _, ok := f.blocks[topicID][name]; !ok {
+		return false, nil
+	}
+	delete(f.blocks[topicID], name)
+	return true, nil
+}
+
+func (f *fakeStore) SetBlockSeverity(_ context.Context, _ int64, topicID int, name string, level models.SeverityLevel) (bool, error) {
+	blk, ok := f.blocks[topicID][name]
+	if !ok {
+		return false, nil
+	}
+	blk.minSeverity = level
+	return true, nil
+}
+
+func (f *fakeStore) AddBlockKeyword(_ context.Context, _ int64, topicID int, name, keyword string) (bool, error) {
+	blk, ok := f.blocks[topicID][name]
+	if !ok {
+		return false, nil
+	}
+	for _, kw := range blk.keywords {
+		if kw == keyword {
+			return true, nil
+		}
+	}
+	blk.keywords = append(blk.keywords, keyword)
+	return true, nil
+}
+
+func (f *fakeStore) RemoveBlockKeyword(_ context.Context, _ int64, topicID int, name, keyword string) (bool, error) {
+	blk, ok := f.blocks[topicID][name]
+	if !ok {
+		return false, nil
+	}
+	for i, kw := range blk.keywords {
+		if kw == keyword {
+			blk.keywords = append(blk.keywords[:i], blk.keywords[i+1:]...)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeStore) ListBlocks(_ context.Context, _ int64, topicID int) ([]models.Block, error) {
+	names := make([]string, 0, len(f.blocks[topicID]))
+	for name := range f.blocks[topicID] {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]models.Block, 0, len(names))
+	for _, name := range names {
+		blk := f.blocks[topicID][name]
+		kws := append([]string(nil), blk.keywords...)
+		sort.Strings(kws)
+		out = append(out, models.Block{Name: name, Keywords: kws, MinSeverity: blk.minSeverity})
+	}
+	return out, nil
 }
 
 func testBot(t *testing.T) (*Bot, *fakeStore) {
 	t.Helper()
 	store := newFakeStore()
 	registry := sources.NewRegistry(stubProvider("nvd"), stubProvider("fstec"))
-	return &Bot{store: store, registry: registry}, store
+	return &Bot{
+		store:      store,
+		registry:   registry,
+		logger:     slog.New(slog.DiscardHandler),
+		pending:    make(map[pendingKey]pendingState),
+		tmKeywords: make(map[scopeKey]tmKeywordsEntry),
+	}, store
 }
 
 // stubProvider is a no-op sources.Provider identified only by name, used to
@@ -112,8 +264,8 @@ func TestMainMenuView(t *testing.T) {
 	if !strings.Contains(text, "1 из 2") {
 		t.Errorf("text = %q, want sources 1 of 2", text)
 	}
-	if len(kb.InlineKeyboard) != 3 {
-		t.Fatalf("main menu has %d rows, want 3 (keywords, sources, close)", len(kb.InlineKeyboard))
+	if len(kb.InlineKeyboard) != 6 {
+		t.Fatalf("main menu has %d rows, want 6 (keywords, sources, severity, blocks, blacklist, close)", len(kb.InlineKeyboard))
 	}
 	if kb.InlineKeyboard[0][0].CallbackData != cbKeywords {
 		t.Errorf("first button callback = %q, want %q", kb.InlineKeyboard[0][0].CallbackData, cbKeywords)

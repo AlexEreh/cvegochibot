@@ -1,7 +1,10 @@
-// Inline-keyboard settings menu: an alternative to the text /addkeyword,
-// /delkeyword, /addsource, /delsource commands for chats that would rather
-// tap buttons than type. Callback data uses a small "s:..." protocol parsed
-// by handleCallbackQuery; view* functions render the (text, keyboard) pair
+// Inline-keyboard settings menu: the only way to mutate a chat/topic's
+// keywords, sources, severity threshold, blocks, and blacklist — every
+// text-command equivalent (former /addkeyword, /delkeyword, /addsource,
+// /delsource, etc.) has been removed in favor of this menu, so operators
+// don't need to remember command syntax for anything that changes
+// configuration. Callback data uses a small "s:..." protocol parsed by
+// handleCallbackQuery; view* functions render the (text, keyboard) pair
 // for a given menu screen.
 package bot
 
@@ -60,13 +63,28 @@ func (b *Bot) mainMenuView(ctx context.Context, chatID int64, topicID int) (stri
 	if err != nil {
 		return "", nil, err
 	}
+	severity, err := b.store.GetScopeSeverity(ctx, chatID, topicID)
+	if err != nil {
+		return "", nil, err
+	}
+	blocks, err := b.store.ListBlocks(ctx, chatID, topicID)
+	if err != nil {
+		return "", nil, err
+	}
+	blacklist, err := b.store.ListBlacklist(ctx, chatID, topicID)
+	if err != nil {
+		return "", nil, err
+	}
 
-	text := fmt.Sprintf("⚙️ <b>Настройки этого чата%s</b>\n\nКлючевых слов: %d\nИсточников включено: %d из %d",
-		topicSuffix(topicID), len(keywords), len(enabled), len(b.registry.Names()))
+	text := fmt.Sprintf("⚙️ <b>Настройки этого чата%s</b>\n\nКлючевых слов: %d\nИсточников включено: %d из %d\nПорог серьёзности: %s\nБлоков: %d\nЧёрный список: %d",
+		topicSuffix(topicID), len(keywords), len(enabled), len(b.registry.Names()), severity.String(), len(blocks), len(blacklist))
 
 	kb := tu.InlineKeyboard(
 		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("🔑 Ключевые слова (%d)", len(keywords))).WithCallbackData(cbKeywords)),
 		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("🗂 Источники (%d/%d)", len(enabled), len(b.registry.Names()))).WithCallbackData(cbSources)),
+		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("⚠️ Порог серьёзности: %s", severity.String())).WithCallbackData(cbSeverity)),
+		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("🎯 Блоки (%d)", len(blocks))).WithCallbackData(cbBlocks)),
+		tu.InlineKeyboardRow(tu.InlineKeyboardButton(fmt.Sprintf("🚫 Чёрный список (%d)", len(blacklist))).WithCallbackData(cbBlacklist)),
 		tu.InlineKeyboardRow(tu.InlineKeyboardButton("✖ Закрыть").WithCallbackData(cbClose)),
 	)
 	return text, kb, nil
@@ -85,7 +103,7 @@ func (b *Bot) keywordsMenuView(ctx context.Context, chatID int64, topicID int) (
 	shown := keywords
 	if len(shown) > maxKeywordButtons {
 		shown = shown[:maxKeywordButtons]
-		text += fmt.Sprintf("\n\n(показаны первые %d из %d — остальные удалите через /delkeyword)", maxKeywordButtons, len(keywords))
+		text += fmt.Sprintf("\n\n(показаны первые %d из %d)", maxKeywordButtons, len(keywords))
 	}
 
 	var rows [][]telego.InlineKeyboardButton
@@ -122,7 +140,7 @@ func (b *Bot) sourcesMenuView(ctx context.Context, chatID int64, topicID int) (s
 			mark = "✅"
 		}
 		rows = append(rows, tu.InlineKeyboardRow(
-			tu.InlineKeyboardButton(mark+" "+n).WithCallbackData(cbSourceTog+n),
+			tu.InlineKeyboardButton(mark+" "+displaySourceName(n)).WithCallbackData(cbSourceTog+n),
 		))
 	}
 	rows = append(rows, tu.InlineKeyboardRow(tu.InlineKeyboardButton("⬅ Назад").WithCallbackData(cbMenu)))
@@ -167,10 +185,11 @@ func (b *Bot) handleCallbackQuery(ctx *th.Context, query telego.CallbackQuery) e
 		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
 			return nil
 		}
-		b.setPending(pendingKey{chatID: chatID, topicID: topicID, userID: query.From.ID})
+		b.setPending(pendingKey{chatID: chatID, topicID: topicID, userID: query.From.ID}, pendingAddKeyword)
 		cancelKb := tu.InlineKeyboard(tu.InlineKeyboardRow(tu.InlineKeyboardButton("❌ Отмена").WithCallbackData(cbKeywords)))
 		b.editMenu(ctx, chatID, messageID,
-			"✍️ Отправьте одно или несколько ключевых слов через пробел одним сообщением (например: nginx iptables nft).",
+			"✍️ Отправьте одно или несколько ключевых слов через пробел одним сообщением (например: nginx iptables nft). "+
+				"Многословную фразу — в кавычках: \"remote code execution\".",
 			cancelKb)
 		b.answerCallback(ctx, query.ID, "", false)
 
@@ -191,6 +210,89 @@ func (b *Bot) handleCallbackQuery(ctx *th.Context, query telego.CallbackQuery) e
 
 	case strings.HasPrefix(data, cbLookbackPage):
 		b.showLookbackPage(ctx, query, chatID, topicID, messageID, strings.TrimPrefix(data, cbLookbackPage))
+
+	case strings.HasPrefix(data, "tm:"):
+		b.handleThreatModelCallback(ctx, query, chatID, topicID, messageID, msg.Chat.Type, data)
+
+	case data == cbSeverity:
+		b.showSeverityMenu(ctx, query, chatID, topicID, messageID)
+
+	case strings.HasPrefix(data, cbSeveritySet):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		b.setSeverityLevel(ctx, query, chatID, topicID, messageID, strings.TrimPrefix(data, cbSeveritySet))
+
+	case data == cbBlocks:
+		b.showBlocksMenu(ctx, query, chatID, topicID, messageID)
+
+	case data == cbBlockNew:
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		b.startNewBlock(ctx, query, chatID, topicID, messageID)
+
+	case strings.HasPrefix(data, cbBlockKwAdd):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		if idx, ok := parseIntSuffix(strings.TrimPrefix(data, cbBlockKwAdd)); ok {
+			b.startBlockKeywordAdd(ctx, query, chatID, topicID, messageID, idx)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	case strings.HasPrefix(data, cbBlockKwDel):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		if blockIdx, kwIdx, ok := parseIntPair(strings.TrimPrefix(data, cbBlockKwDel)); ok {
+			b.deleteBlockKeywordByIndex(ctx, query, chatID, topicID, messageID, blockIdx, kwIdx)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	case strings.HasPrefix(data, cbBlockSevSet):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		if blockIdx, level, ok := parseIntPair(strings.TrimPrefix(data, cbBlockSevSet)); ok {
+			b.setBlockSeverityByIndex(ctx, query, chatID, topicID, messageID, blockIdx, level)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	case strings.HasPrefix(data, cbBlockDel):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		if idx, ok := parseIntSuffix(strings.TrimPrefix(data, cbBlockDel)); ok {
+			b.deleteBlockByIndex(ctx, query, chatID, topicID, messageID, idx)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	case strings.HasPrefix(data, cbBlockView):
+		if idx, ok := parseIntSuffix(strings.TrimPrefix(data, cbBlockView)); ok {
+			b.showBlockDetail(ctx, query, chatID, topicID, messageID, idx)
+		} else {
+			b.answerCallback(ctx, query.ID, "", false)
+		}
+
+	case data == cbBlacklist:
+		b.showBlacklistMenu(ctx, query, chatID, topicID, messageID)
+
+	case data == cbBlacklistAdd:
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		b.startBlacklistAdd(ctx, query, chatID, topicID, messageID)
+
+	case strings.HasPrefix(data, cbBlacklistDel):
+		if !b.guardAdminCallback(ctx, query, chatID, msg.Chat.Type) {
+			return nil
+		}
+		b.deleteBlacklistByIndex(ctx, query, chatID, topicID, messageID, strings.TrimPrefix(data, cbBlacklistDel))
 
 	default:
 		b.answerCallback(ctx, query.ID, "", false)
@@ -320,7 +422,14 @@ func (b *Bot) editMenu(ctx context.Context, chatID int64, messageID int, text st
 		WithChatID(tu.ID(chatID)).
 		WithMessageID(messageID).
 		WithText(text).
-		WithParseMode(telego.ModeHTML)
+		WithParseMode(telego.ModeHTML).
+		// editMessageText does not inherit the original message's
+		// link_preview_options — omitting this here re-enables a preview
+		// for the first URL in text even though the original SendMessage
+		// disabled one (observed via /lookback pagination: paging back to
+		// a page whose text starts with a vulnerability link re-triggered
+		// a preview card that the initial send had correctly suppressed).
+		WithLinkPreviewOptions(&telego.LinkPreviewOptions{IsDisabled: true})
 	if kb != nil {
 		params = params.WithReplyMarkup(kb)
 	}
@@ -362,8 +471,8 @@ func (b *Bot) guardAdminCallback(ctx context.Context, query telego.CallbackQuery
 }
 
 // handlePendingText captures a plain-text message as input for a pending
-// action started via the settings menu (currently only "add keywords").
-// Messages from users/scopes with no pending action are ignored silently.
+// action started via the settings menu or /threatmodel. Messages from
+// users/scopes with no pending action are ignored silently.
 func (b *Bot) handlePendingText(ctx *th.Context, m telego.Message) error {
 	userID := userIDOf(m)
 	if userID == 0 {
@@ -371,16 +480,28 @@ func (b *Bot) handlePendingText(ctx *th.Context, m telego.Message) error {
 	}
 
 	key := pendingKey{chatID: m.Chat.ID, topicID: topicIDOf(m), userID: userID}
-	if !b.takePending(key) {
+	state, ok := b.takePending(key)
+	if !ok {
 		return nil
 	}
 
-	b.handlePendingAddKeyword(ctx, m, key)
+	switch state.kind {
+	case pendingAddKeyword:
+		b.handlePendingAddKeyword(ctx, m, key)
+	case pendingThreatModelDescription:
+		b.handlePendingThreatModelDescription(ctx, m, key)
+	case pendingNewBlockName:
+		b.handlePendingNewBlockName(ctx, m, key)
+	case pendingBlockKeyword:
+		b.handlePendingBlockKeyword(ctx, m, key, state.blockIndex)
+	case pendingBlacklistAdd:
+		b.handlePendingBlacklistAdd(ctx, m, key)
+	}
 	return nil
 }
 
 func (b *Bot) handlePendingAddKeyword(ctx *th.Context, m telego.Message, key pendingKey) {
-	words := normalizeWords(strings.Fields(m.Text))
+	words := normalizeWords(splitPhrases(m.Text))
 	if len(words) == 0 {
 		b.reply(ctx, m, "Не нашёл ни одного слова. Откройте /settings и попробуйте снова.")
 		return

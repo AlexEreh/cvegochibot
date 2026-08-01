@@ -40,6 +40,37 @@ type ScannerConfig struct {
 	HTTPTimeout  time.Duration `koanf:"http_timeout"`
 }
 
+// LLMConfig holds OpenAI-compatible chat completions settings for
+// /threatmodel. BaseURL, APIKey, and Model must all be set for the feature
+// to be enabled; it's off by default (empty APIKey) since it's an optional
+// external dependency with a real per-call cost, not something every
+// deployment needs.
+type LLMConfig struct {
+	// BaseURL is the API root, e.g. "https://api.openai.com/v1" or any
+	// self-hosted/proxy endpoint implementing the same REST shape (vLLM,
+	// Ollama, LiteLLM, ...).
+	BaseURL     string        `koanf:"base_url"`
+	APIKey      string        `koanf:"api_key"`
+	Model       string        `koanf:"model"`
+	HTTPTimeout time.Duration `koanf:"http_timeout"`
+}
+
+// LangFuseConfig holds optional Langfuse tracing settings for LLM calls.
+// Purely observability — tracing failures never affect /threatmodel's
+// actual result (see llm.LangFuseTracer). Disabled unless Host, PublicKey,
+// and SecretKey are all set.
+type LangFuseConfig struct {
+	Host      string `koanf:"host"`
+	PublicKey string `koanf:"public_key"`
+	SecretKey string `koanf:"secret_key"`
+}
+
+// ThreatModelConfig holds settings for the /threatmodel command.
+type ThreatModelConfig struct {
+	LLM      LLMConfig      `koanf:"llm"`
+	LangFuse LangFuseConfig `koanf:"langfuse"`
+}
+
 // NVDConfig holds NVD CVE API 2.0 connection settings.
 type NVDConfig struct {
 	BaseURL        string `koanf:"base_url"`
@@ -58,6 +89,13 @@ type FSTECConfig struct {
 	// only the system trust store is used and requests may fail TLS
 	// verification. See README for how to obtain the certificate.
 	ExtraCACertPath string `koanf:"extra_ca_cert_path"`
+	// FetchTrustedCA, when true, downloads and pins (by fingerprint) the
+	// official Russian Trusted Root CA at runtime, then discovers and
+	// verifies the intermediate currently signing the export host's TLS
+	// chain — an alternative to ExtraCACertPath that doesn't require the
+	// operator to manually obtain and place a certificate file. See
+	// README's "БДУ ФСТЭК и TLS" section for the security rationale.
+	FetchTrustedCA bool `koanf:"fetch_trusted_ca"`
 }
 
 // KEVConfig holds CISA Known Exploited Vulnerabilities catalog settings.
@@ -101,12 +139,13 @@ type AdminConfig struct {
 
 // Config is the root application configuration.
 type Config struct {
-	Telegram TelegramConfig `koanf:"telegram"`
-	Storage  StorageConfig  `koanf:"storage"`
-	Scanner  ScannerConfig  `koanf:"scanner"`
-	Sources  SourcesConfig  `koanf:"sources"`
-	Log      LogConfig      `koanf:"log"`
-	Admin    AdminConfig    `koanf:"admin"`
+	Telegram    TelegramConfig    `koanf:"telegram"`
+	Storage     StorageConfig     `koanf:"storage"`
+	Scanner     ScannerConfig     `koanf:"scanner"`
+	Sources     SourcesConfig     `koanf:"sources"`
+	Log         LogConfig         `koanf:"log"`
+	Admin       AdminConfig       `koanf:"admin"`
+	ThreatModel ThreatModelConfig `koanf:"threatmodel"`
 }
 
 // EnvPrefix is the prefix recognized on environment variables that override
@@ -138,6 +177,7 @@ var envKeyMap = map[string]string{
 	"FSTEC_REFRESH_INTERVAL":        "sources.fstec.refresh_interval",
 	"FSTEC_DOWNLOAD_TIMEOUT":        "sources.fstec.download_timeout",
 	"FSTEC_EXTRA_CA_CERT_PATH":      "sources.fstec.extra_ca_cert_path",
+	"FSTEC_FETCH_TRUSTED_CA":        "sources.fstec.fetch_trusted_ca",
 	"KEV_FEED_URL":                  "sources.kev.feed_url",
 	"KEV_REFRESH_INTERVAL":          "sources.kev.refresh_interval",
 	"KEV_HTTP_TIMEOUT":              "sources.kev.http_timeout",
@@ -147,6 +187,13 @@ var envKeyMap = map[string]string{
 	"GHSA_HTTP_TIMEOUT":             "sources.ghsa.http_timeout",
 	"LOG_LEVEL":                     "log.level",
 	"ADMIN_REQUIRE_GROUP_ADMIN":     "admin.require_group_admin",
+	"LLM_BASE_URL":                  "threatmodel.llm.base_url",
+	"LLM_API_KEY":                   "threatmodel.llm.api_key",
+	"LLM_MODEL":                     "threatmodel.llm.model",
+	"LLM_HTTP_TIMEOUT":              "threatmodel.llm.http_timeout",
+	"LANGFUSE_HOST":                 "threatmodel.langfuse.host",
+	"LANGFUSE_PUBLIC_KEY":           "threatmodel.langfuse.public_key",
+	"LANGFUSE_SECRET_KEY":           "threatmodel.langfuse.secret_key",
 }
 
 func defaults() Config {
@@ -186,6 +233,14 @@ func defaults() Config {
 		},
 		Admin: AdminConfig{
 			RequireGroupAdmin: true,
+		},
+		ThreatModel: ThreatModelConfig{
+			LLM: LLMConfig{
+				// BaseURL/APIKey/Model deliberately left empty: /threatmodel
+				// is opt-in (see README) and llm.Client.Configured reports
+				// false until an operator sets all three.
+				HTTPTimeout: 60 * time.Second,
+			},
 		},
 	}
 }

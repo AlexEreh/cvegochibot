@@ -8,11 +8,13 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/alexereshkin/cvegochibot/internal/bot"
 	"github.com/alexereshkin/cvegochibot/internal/config"
+	"github.com/alexereshkin/cvegochibot/internal/llm"
 	"github.com/alexereshkin/cvegochibot/internal/scanner"
 	"github.com/alexereshkin/cvegochibot/internal/sources"
 	"github.com/alexereshkin/cvegochibot/internal/sources/fstec"
@@ -20,6 +22,7 @@ import (
 	"github.com/alexereshkin/cvegochibot/internal/sources/kev"
 	"github.com/alexereshkin/cvegochibot/internal/sources/nvd"
 	"github.com/alexereshkin/cvegochibot/internal/storage"
+	"github.com/alexereshkin/cvegochibot/internal/threatmodel"
 )
 
 const shutdownTimeout = 15 * time.Second
@@ -46,7 +49,21 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	store, err := storage.Open(ctx, cfg.Storage.Path)
+	// Resolved (not the raw, possibly-relative cfg.Storage.Path) so the
+	// startup log line unambiguously says which file is actually in use.
+	// A relative storage.path (the default, "./data/bot.db") resolves
+	// against the process's working directory — running the bot manually
+	// from a shell and via systemd (which sets an absolute
+	// BOT_STORAGE_PATH; see deploy/systemd/cvegochibot.service) with a
+	// relative path configured would silently open two different,
+	// unrelated database files, which looks exactly like the chat's
+	// keywords "reset" even though nothing was ever deleted.
+	storagePath, err := filepath.Abs(cfg.Storage.Path)
+	if err != nil {
+		return fmt.Errorf("resolving storage path %s: %w", cfg.Storage.Path, err)
+	}
+
+	store, err := storage.Open(ctx, storagePath)
 	if err != nil {
 		return fmt.Errorf("opening storage: %w", err)
 	}
@@ -65,6 +82,7 @@ func run() error {
 		Token:             cfg.Telegram.Token,
 		Debug:             cfg.Telegram.Debug,
 		RequireGroupAdmin: cfg.Admin.RequireGroupAdmin,
+		ThreatModel:       buildThreatModelGenerator(cfg, logger),
 	}, store, registry, logger)
 	if err != nil {
 		return fmt.Errorf("starting bot: %w", err)
@@ -99,7 +117,7 @@ func run() error {
 		botDone <- tgBot.Start()
 	}()
 
-	logger.Info("bot started", "storage", cfg.Storage.Path, "sources", registry.Names())
+	logger.Info("bot started", "storage", storagePath, "sources", registry.Names())
 
 	select {
 	case err := <-botDone:
@@ -135,6 +153,7 @@ func buildRegistry(cfg *config.Config) (*sources.Registry, error) {
 		cfg.Sources.FSTEC.ExportURL,
 		cfg.Sources.FSTEC.DownloadTimeout,
 		cfg.Sources.FSTEC.ExtraCACertPath,
+		cfg.Sources.FSTEC.FetchTrustedCA,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("configuring fstec source: %w", err)
@@ -144,6 +163,29 @@ func buildRegistry(cfg *config.Config) (*sources.Registry, error) {
 	ghsaProvider := ghsa.New(cfg.Sources.GHSA.BaseURL, cfg.Sources.GHSA.Token, cfg.Sources.GHSA.HTTPTimeout)
 
 	return sources.NewRegistry(nvdProvider, fstecProvider, kevProvider, ghsaProvider), nil
+}
+
+// buildThreatModelGenerator wires up /threatmodel's LLM client (and, if
+// configured, Langfuse tracing of its calls). The returned Generator is
+// safe to pass through unconditionally — threatmodel.Generator.Configured
+// reports false and Generate returns ErrNotConfigured when
+// cfg.ThreatModel.LLM wasn't fully set, so the command replies explaining
+// how to enable it instead of the feature silently not existing.
+func buildThreatModelGenerator(cfg *config.Config, logger *slog.Logger) *threatmodel.Generator {
+	tracer := llm.NewLangFuseTracer(
+		cfg.ThreatModel.LangFuse.Host,
+		cfg.ThreatModel.LangFuse.PublicKey,
+		cfg.ThreatModel.LangFuse.SecretKey,
+		logger,
+	)
+	client := llm.New(
+		cfg.ThreatModel.LLM.BaseURL,
+		cfg.ThreatModel.LLM.APIKey,
+		cfg.ThreatModel.LLM.Model,
+		cfg.ThreatModel.LLM.HTTPTimeout,
+		tracer,
+	)
+	return threatmodel.New(client)
 }
 
 // runHousekeeping periodically prunes bookkeeping rows older than

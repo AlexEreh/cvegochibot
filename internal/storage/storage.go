@@ -14,10 +14,23 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
+	"modernc.org/sqlite" // registers the "sqlite" database/sql driver; also used directly for sqlite.Error
 
 	"github.com/alexereshkin/cvegochibot/internal/models"
 )
+
+// sqliteConstraintUnique is SQLite's SQLITE_CONSTRAINT_UNIQUE result code
+// (a UNIQUE index or PRIMARY KEY violation) — see
+// https://www.sqlite.org/rescode.html#constraint_unique.
+const sqliteConstraintUnique = 2067
+
+// isUniqueConstraintErr reports whether err is a SQLite unique-constraint
+// violation, so callers can turn it into a specific sentinel error (e.g.
+// ErrBlockExists) instead of a generic wrapped failure.
+func isUniqueConstraintErr(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr.Code() == sqliteConstraintUnique
+}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS keywords (
@@ -26,6 +39,50 @@ CREATE TABLE IF NOT EXISTS keywords (
 	keyword    TEXT NOT NULL COLLATE NOCASE,
 	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	PRIMARY KEY (chat_id, topic_id, keyword)
+);
+
+-- blacklist holds terms that suppress a notification entirely for a
+-- chat/topic: if a vulnerability's match text contains any blacklisted
+-- term, it is not reported regardless of which keyword or block would
+-- otherwise have matched it — see models.Scope.Matches.
+CREATE TABLE IF NOT EXISTS blacklist (
+	chat_id    INTEGER NOT NULL,
+	topic_id   INTEGER NOT NULL DEFAULT 0,
+	phrase     TEXT NOT NULL COLLATE NOCASE,
+	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (chat_id, topic_id, phrase)
+);
+
+-- scope_settings holds per-(chat,topic) settings that aren't naturally a
+-- row-per-item table like keywords/chat_sources. Currently just
+-- min_severity, the threshold applied to the scope's default (unblocked)
+-- keyword set — see models.Vulnerability.MeetsThreshold. A scope with no
+-- row here has the zero value (models.SeverityAny — no threshold).
+CREATE TABLE IF NOT EXISTS scope_settings (
+	chat_id      INTEGER NOT NULL,
+	topic_id     INTEGER NOT NULL DEFAULT 0,
+	min_severity INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (chat_id, topic_id)
+);
+
+-- blocks are named, independently-thresholded keyword/phrase groups within
+-- a chat/topic — see models.Block. Keywords belonging to a block live in
+-- block_keywords, not the main keywords table, which continues to hold
+-- only the scope's default (unblocked, scope_settings-thresholded) set.
+CREATE TABLE IF NOT EXISTS blocks (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	chat_id      INTEGER NOT NULL,
+	topic_id     INTEGER NOT NULL DEFAULT 0,
+	name         TEXT NOT NULL COLLATE NOCASE,
+	min_severity INTEGER NOT NULL DEFAULT 0,
+	created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE (chat_id, topic_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS block_keywords (
+	block_id INTEGER NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
+	keyword  TEXT NOT NULL COLLATE NOCASE,
+	PRIMARY KEY (block_id, keyword)
 );
 
 CREATE TABLE IF NOT EXISTS chat_sources (
@@ -71,10 +128,28 @@ CREATE TABLE IF NOT EXISTS vulnerability_sources (
 	-- kept so /lookback can search history with identical semantics
 	-- instead of only matching on the short title.
 	match_text TEXT NOT NULL DEFAULT '',
-	updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	-- updated_at is when the bot last wrote this row (bookkeeping time) —
+	-- it advances every time a poll re-matches an already-known
+	-- vulnerability, even one with no real change, so it does not mean
+	-- "this vulnerability is new". vuln_updated_at is the vulnerability's
+	-- own last-changed time (Modified falling back to Published) and is
+	-- what /lookback sorts by; see SearchVulnerabilities.
+	updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	vuln_updated_at TIMESTAMP,
 	PRIMARY KEY (group_key, source)
 );
 CREATE INDEX IF NOT EXISTS idx_vulnerability_sources_updated_at ON vulnerability_sources(updated_at);
+
+-- threat_profiles holds the free-text infrastructure/product/area-of-
+-- responsibility description a chat/topic has supplied for /threatmodel,
+-- so it can be re-run or regenerated later without re-entering it.
+CREATE TABLE IF NOT EXISTS threat_profiles (
+	chat_id     INTEGER NOT NULL,
+	topic_id    INTEGER NOT NULL DEFAULT 0,
+	description TEXT NOT NULL,
+	updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (chat_id, topic_id)
+);
 `
 
 // migrations lists schema changes applied to a database that may already
@@ -86,6 +161,7 @@ var migrations = []struct {
 	table, column, ddl string
 }{
 	{"vulnerability_sources", "match_text", `ALTER TABLE vulnerability_sources ADD COLUMN match_text TEXT NOT NULL DEFAULT ''`},
+	{"vulnerability_sources", "vuln_updated_at", `ALTER TABLE vulnerability_sources ADD COLUMN vuln_updated_at TIMESTAMP`},
 }
 
 func applyMigrations(ctx context.Context, db *sql.DB) error {
@@ -231,6 +307,63 @@ func (s *Store) ListKeywords(ctx context.Context, chatID int64, topicID int) ([]
 	return keywords, nil
 }
 
+// AddBlacklist adds phrase to chatID/topicID's blacklist — see the
+// blacklist table's doc comment for what it does to matching.
+func (s *Store) AddBlacklist(ctx context.Context, chatID int64, topicID int, phrase string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO blacklist (chat_id, topic_id, phrase) VALUES (?, ?, ?)
+		 ON CONFLICT (chat_id, topic_id, phrase) DO NOTHING`,
+		chatID, topicID, phrase,
+	)
+	if err != nil {
+		return fmt.Errorf("storage: adding blacklist entry: %w", err)
+	}
+	return nil
+}
+
+// RemoveBlacklist removes phrase from the given chat/topic scope's
+// blacklist. It reports whether a row was actually deleted.
+func (s *Store) RemoveBlacklist(ctx context.Context, chatID int64, topicID int, phrase string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM blacklist WHERE chat_id = ? AND topic_id = ? AND phrase = ?`,
+		chatID, topicID, phrase,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: removing blacklist entry: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: removing blacklist entry: %w", err)
+	}
+	return n > 0, nil
+}
+
+// ListBlacklist returns every blacklisted term for the given chat/topic
+// scope, alphabetically.
+func (s *Store) ListBlacklist(ctx context.Context, chatID int64, topicID int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT phrase FROM blacklist WHERE chat_id = ? AND topic_id = ? ORDER BY phrase`,
+		chatID, topicID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("storage: listing blacklist: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var phrases []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("storage: scanning blacklist entry: %w", err)
+		}
+		phrases = append(phrases, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: listing blacklist: %w", err)
+	}
+	return phrases, nil
+}
+
 // AddSource enables source for the given chat/topic scope.
 func (s *Store) AddSource(ctx context.Context, chatID int64, topicID int, source string) error {
 	_, err := s.db.ExecContext(ctx,
@@ -317,12 +450,250 @@ func (s *Store) ListSourcesWithEnabledAt(ctx context.Context, chatID int64, topi
 	return result, nil
 }
 
+// GetThreatProfile returns the saved infrastructure/area-of-responsibility
+// description for chatID/topicID, if one has been set via /threatmodel.
+func (s *Store) GetThreatProfile(ctx context.Context, chatID int64, topicID int) (string, bool, error) {
+	var description string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT description FROM threat_profiles WHERE chat_id = ? AND topic_id = ?`,
+		chatID, topicID,
+	).Scan(&description)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("storage: reading threat profile: %w", err)
+	}
+	return description, true, nil
+}
+
+// SetThreatProfile saves (or replaces) chatID/topicID's threat-model
+// description.
+func (s *Store) SetThreatProfile(ctx context.Context, chatID int64, topicID int, description string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO threat_profiles (chat_id, topic_id, description, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT (chat_id, topic_id) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at`,
+		chatID, topicID, description,
+	)
+	if err != nil {
+		return fmt.Errorf("storage: saving threat profile: %w", err)
+	}
+	return nil
+}
+
+// DeleteThreatProfile removes chatID/topicID's threat-model description, if
+// any, reporting whether one existed.
+func (s *Store) DeleteThreatProfile(ctx context.Context, chatID int64, topicID int) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM threat_profiles WHERE chat_id = ? AND topic_id = ?`,
+		chatID, topicID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: deleting threat profile: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: deleting threat profile: %w", err)
+	}
+	return n > 0, nil
+}
+
+// GetScopeSeverity returns chatID/topicID's minimum severity threshold for
+// its default (unblocked) keyword set — models.SeverityAny (no threshold)
+// if never set.
+func (s *Store) GetScopeSeverity(ctx context.Context, chatID int64, topicID int) (models.SeverityLevel, error) {
+	var level int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT min_severity FROM scope_settings WHERE chat_id = ? AND topic_id = ?`,
+		chatID, topicID,
+	).Scan(&level)
+	if errors.Is(err, sql.ErrNoRows) {
+		return models.SeverityAny, nil
+	}
+	if err != nil {
+		return models.SeverityAny, fmt.Errorf("storage: reading scope severity: %w", err)
+	}
+	return models.SeverityLevel(level), nil
+}
+
+// SetScopeSeverity sets chatID/topicID's minimum severity threshold for its
+// default (unblocked) keyword set.
+func (s *Store) SetScopeSeverity(ctx context.Context, chatID int64, topicID int, level models.SeverityLevel) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO scope_settings (chat_id, topic_id, min_severity) VALUES (?, ?, ?)
+		 ON CONFLICT (chat_id, topic_id) DO UPDATE SET min_severity = excluded.min_severity`,
+		chatID, topicID, int(level),
+	)
+	if err != nil {
+		return fmt.Errorf("storage: setting scope severity: %w", err)
+	}
+	return nil
+}
+
+// AddBlock creates a new, empty block named name in chatID/topicID.
+// Reports a wrapped models.ErrBlockExists if a block with that name
+// (matched case-insensitively — the column is COLLATE NOCASE) already
+// exists there.
+func (s *Store) AddBlock(ctx context.Context, chatID int64, topicID int, name string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO blocks (chat_id, topic_id, name) VALUES (?, ?, ?)`,
+		chatID, topicID, name,
+	)
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return fmt.Errorf("storage: adding block %q: %w", name, models.ErrBlockExists)
+		}
+		return fmt.Errorf("storage: adding block: %w", err)
+	}
+	return nil
+}
+
+// DeleteBlock removes a block and its keywords (block_keywords cascades via
+// its foreign key), reporting whether one existed.
+func (s *Store) DeleteBlock(ctx context.Context, chatID int64, topicID int, name string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM blocks WHERE chat_id = ? AND topic_id = ? AND name = ?`,
+		chatID, topicID, name,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: deleting block: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: deleting block: %w", err)
+	}
+	return n > 0, nil
+}
+
+// SetBlockSeverity sets name's minimum severity threshold, reporting
+// whether a block with that name existed.
+func (s *Store) SetBlockSeverity(ctx context.Context, chatID int64, topicID int, name string, level models.SeverityLevel) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE blocks SET min_severity = ? WHERE chat_id = ? AND topic_id = ? AND name = ?`,
+		int(level), chatID, topicID, name,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: setting block severity: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: setting block severity: %w", err)
+	}
+	return n > 0, nil
+}
+
+// AddBlockKeyword adds keyword to the named block, reporting whether the
+// block existed (a keyword can't be added to one that doesn't).
+func (s *Store) AddBlockKeyword(ctx context.Context, chatID int64, topicID int, name, keyword string) (bool, error) {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO block_keywords (block_id, keyword)
+		 SELECT id, ? FROM blocks WHERE chat_id = ? AND topic_id = ? AND name = ?
+		 ON CONFLICT (block_id, keyword) DO NOTHING`,
+		keyword, chatID, topicID, name,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: adding block keyword: %w", err)
+	}
+	// A duplicate keyword hits ON CONFLICT DO NOTHING (0 rows affected)
+	// despite the block existing, so existence is checked separately
+	// rather than trusting RowsAffected here.
+	exists, err := s.blockExists(ctx, chatID, topicID, name)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// RemoveBlockKeyword removes keyword from the named block, reporting
+// whether it was actually present.
+func (s *Store) RemoveBlockKeyword(ctx context.Context, chatID int64, topicID int, name, keyword string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM block_keywords WHERE keyword = ? AND block_id = (
+		 	SELECT id FROM blocks WHERE chat_id = ? AND topic_id = ? AND name = ?
+		 )`,
+		keyword, chatID, topicID, name,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: removing block keyword: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: removing block keyword: %w", err)
+	}
+	return n > 0, nil
+}
+
+func (s *Store) blockExists(ctx context.Context, chatID int64, topicID int, name string) (bool, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM blocks WHERE chat_id = ? AND topic_id = ? AND name = ?`,
+		chatID, topicID, name,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("storage: checking block existence: %w", err)
+	}
+	return true, nil
+}
+
+// ListBlocks returns every block defined for chatID/topicID, each fully
+// populated with its keywords, ordered by name.
+func (s *Store) ListBlocks(ctx context.Context, chatID int64, topicID int) ([]models.Block, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT b.name, b.min_severity, bk.keyword
+		 FROM blocks b
+		 LEFT JOIN block_keywords bk ON bk.block_id = b.id
+		 WHERE b.chat_id = ? AND b.topic_id = ?
+		 ORDER BY b.name, bk.keyword`,
+		chatID, topicID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("storage: listing blocks: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	order := make([]string, 0)
+	byName := make(map[string]*models.Block)
+	for rows.Next() {
+		var name string
+		var minSeverity int
+		var keyword sql.NullString
+		if err := rows.Scan(&name, &minSeverity, &keyword); err != nil {
+			return nil, fmt.Errorf("storage: scanning block: %w", err)
+		}
+		blk, ok := byName[name]
+		if !ok {
+			blk = &models.Block{Name: name, MinSeverity: models.SeverityLevel(minSeverity)}
+			byName[name] = blk
+			order = append(order, name)
+		}
+		if keyword.Valid {
+			blk.Keywords = append(blk.Keywords, keyword.String)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: listing blocks: %w", err)
+	}
+
+	out := make([]models.Block, 0, len(order))
+	for _, name := range order {
+		out = append(out, *byName[name])
+	}
+	return out, nil
+}
+
 // ListScopes returns every chat/topic scope that has at least one keyword
-// registered, each populated with its keywords and enabled sources. It is
-// used by the scanner to match freshly fetched vulnerabilities.
+// or block registered, each populated with its keywords, severity
+// threshold, blocks, and enabled sources. It is used by the scanner to
+// match freshly fetched vulnerabilities.
 func (s *Store) ListScopes(ctx context.Context) ([]models.Scope, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT DISTINCT chat_id, topic_id FROM keywords ORDER BY chat_id, topic_id`,
+		`SELECT chat_id, topic_id FROM keywords
+		 UNION
+		 SELECT chat_id, topic_id FROM blocks
+		 ORDER BY chat_id, topic_id`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: listing scopes: %w", err)
@@ -351,15 +722,30 @@ func (s *Store) ListScopes(ctx context.Context) ([]models.Scope, error) {
 		if err != nil {
 			return nil, err
 		}
+		minSeverity, err := s.GetScopeSeverity(ctx, k.chatID, k.topicID)
+		if err != nil {
+			return nil, err
+		}
+		blocks, err := s.ListBlocks(ctx, k.chatID, k.topicID)
+		if err != nil {
+			return nil, err
+		}
+		blacklist, err := s.ListBlacklist(ctx, k.chatID, k.topicID)
+		if err != nil {
+			return nil, err
+		}
 		srcs, err := s.ListSourcesWithEnabledAt(ctx, k.chatID, k.topicID)
 		if err != nil {
 			return nil, err
 		}
 		scopes = append(scopes, models.Scope{
-			ChatID:   k.chatID,
-			TopicID:  k.topicID,
-			Keywords: kws,
-			Sources:  srcs,
+			ChatID:      k.chatID,
+			TopicID:     k.topicID,
+			Keywords:    kws,
+			MinSeverity: minSeverity,
+			Blocks:      blocks,
+			Blacklist:   blacklist,
+			Sources:     srcs,
 		})
 	}
 	return scopes, nil
@@ -446,14 +832,25 @@ func (s *Store) ProviderLastRun(ctx context.Context, source string) (time.Time, 
 // later cross-referencing and for /lookback search. Calling it again for
 // the same (groupKey, source) pair refreshes the stored details rather
 // than duplicating the row.
-func (s *Store) UpsertVulnerabilitySource(ctx context.Context, groupKey, source, vulnID, title, url, matchText string) error {
+// UpsertVulnerabilitySource records that source reports groupKey.
+// vulnUpdated is the vulnerability's own last-changed time (typically
+// models.Vulnerability.Timestamp()) — distinct from the row's updated_at,
+// which tracks when the bot wrote it and is not what /lookback should sort
+// by. A zero vulnUpdated is stored as NULL, so SearchVulnerabilities falls
+// back to updated_at for it rather than sorting it as the epoch.
+func (s *Store) UpsertVulnerabilitySource(ctx context.Context, groupKey, source, vulnID, title, url, matchText string, vulnUpdated time.Time) error {
+	var vulnUpdatedArg any
+	if !vulnUpdated.IsZero() {
+		vulnUpdatedArg = vulnUpdated
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO vulnerability_sources (group_key, source, vuln_id, title, url, match_text, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		`INSERT INTO vulnerability_sources (group_key, source, vuln_id, title, url, match_text, updated_at, vuln_updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
 		 ON CONFLICT (group_key, source) DO UPDATE SET
 		 	vuln_id = excluded.vuln_id, title = excluded.title, url = excluded.url,
-		 	match_text = excluded.match_text, updated_at = excluded.updated_at`,
-		groupKey, source, vulnID, title, url, matchText,
+		 	match_text = excluded.match_text, updated_at = excluded.updated_at,
+		 	vuln_updated_at = excluded.vuln_updated_at`,
+		groupKey, source, vulnID, title, url, matchText, vulnUpdatedArg,
 	)
 	if err != nil {
 		return fmt.Errorf("storage: upserting vulnerability source: %w", err)
@@ -541,7 +938,7 @@ func (s *Store) ListVulnerabilitySources(ctx context.Context, groupKey string) (
 // Scope.PredatesSubscription) — so a chat can browse its full keyword
 // history on demand instead of only what happened to arrive after they
 // subscribed.
-func (s *Store) SearchVulnerabilities(ctx context.Context, keywords []string) ([]models.LookbackResult, error) {
+func (s *Store) SearchVulnerabilities(ctx context.Context, chatID int64, topicID int, keywords []string) ([]models.LookbackResult, error) {
 	lowerKeywords := make([]string, 0, len(keywords))
 	for _, kw := range keywords {
 		if kw = strings.ToLower(strings.TrimSpace(kw)); kw != "" {
@@ -552,8 +949,18 @@ func (s *Store) SearchVulnerabilities(ctx context.Context, keywords []string) ([
 		return nil, nil
 	}
 
+	blacklist, err := s.ListBlacklist(ctx, chatID, topicID)
+	if err != nil {
+		return nil, err
+	}
+	lowerBlacklist := make([]string, len(blacklist))
+	for i, b := range blacklist {
+		lowerBlacklist[i] = strings.ToLower(b)
+	}
+
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT group_key, source, title, url, match_text, updated_at FROM vulnerability_sources ORDER BY group_key, source`,
+		`SELECT group_key, source, title, url, match_text, updated_at, vuln_updated_at
+		 FROM vulnerability_sources ORDER BY group_key, source`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: searching vulnerabilities: %w", err)
@@ -570,8 +977,13 @@ func (s *Store) SearchVulnerabilities(ctx context.Context, keywords []string) ([
 	for rows.Next() {
 		var groupKey, source, title, url, matchText string
 		var updatedAt time.Time
-		if err := rows.Scan(&groupKey, &source, &title, &url, &matchText, &updatedAt); err != nil {
+		var vulnUpdatedAt sql.NullTime
+		if err := rows.Scan(&groupKey, &source, &title, &url, &matchText, &updatedAt, &vulnUpdatedAt); err != nil {
 			return nil, fmt.Errorf("storage: scanning vulnerability: %w", err)
+		}
+		effective := updatedAt
+		if vulnUpdatedAt.Valid {
+			effective = vulnUpdatedAt.Time
 		}
 
 		g, ok := groups[groupKey]
@@ -582,8 +994,8 @@ func (s *Store) SearchVulnerabilities(ctx context.Context, keywords []string) ([
 		}
 		g.result.Sources = append(g.result.Sources, source)
 		g.matchTexts = append(g.matchTexts, matchText)
-		if updatedAt.After(g.result.Updated) {
-			g.result.Updated = updatedAt
+		if effective.After(g.result.Updated) {
+			g.result.Updated = effective
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -593,9 +1005,18 @@ func (s *Store) SearchVulnerabilities(ctx context.Context, keywords []string) ([
 	out := make([]models.LookbackResult, 0, len(order))
 	for _, key := range order {
 		g := groups[key]
-		if matchesAnyKeyword(g.matchTexts, lowerKeywords) {
-			out = append(out, g.result)
+		if !matchesAnyKeyword(g.matchTexts, lowerKeywords) {
+			continue
 		}
+
+		notified, err := s.IsSeen(ctx, chatID, topicID, key)
+		if err != nil {
+			return nil, err
+		}
+		g.result.Notified = notified
+		g.result.Blacklisted = len(lowerBlacklist) > 0 && matchesAnyKeyword(g.matchTexts, lowerBlacklist)
+
+		out = append(out, g.result)
 	}
 
 	sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })

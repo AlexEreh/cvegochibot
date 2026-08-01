@@ -45,8 +45,16 @@ sources:
     # most default OS trust stores. Point this at a PEM file containing
     # that CA certificate to allow the connection; leave empty to rely on
     # the system trust store (works if it already carries that root, e.g.
-    # via OS-level configuration).
+    # via OS-level configuration) or on fetch_trusted_ca below.
     extra_ca_cert_path: ""
+    # When true, downloads and pins (by fingerprint) the official Russian
+    # Trusted Root CA at startup, then discovers and cryptographically
+    # verifies the intermediate certificate currently used by
+    # bdu.fstec.ru — no manual certificate file needed. Requires outbound
+    # HTTPS access to gu-st.ru and to whatever "CA Issuers" URL
+    # bdu.fstec.ru's certificate advertises. See README's "БДУ ФСТЭК и
+    # TLS" section before enabling.
+    fetch_trusted_ca: false
 
   kev:
     feed_url: "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
@@ -71,7 +79,32 @@ log:
   level: info
 
 admin:
-  # When true, /addkeyword, /delkeyword, /addsource, /delsource are
-  # restricted to chat administrators in groups/supergroups/channels.
-  # Private chats are never restricted.
+  # When true, mutating actions (the /settings buttons that add/remove
+  # keywords, sources, blocks, blacklist terms, or change the severity
+  # threshold) are restricted to chat administrators in
+  # groups/supergroups/channels. Private chats are never restricted.
   require_group_admin: true
+
+threatmodel:
+  # /threatmodel: given a free-text description of an infrastructure or
+  # product and its area of responsibility, an LLM generates an intruder
+  # model ("модель нарушителя"), a threat model ("модель угроз"), and a
+  # list of technology/product keywords the bot can then search for. Opt-in
+  # — the command replies that the feature isn't configured until all
+  # three llm.* fields below are set. See README's "/threatmodel" section.
+  llm:
+    # Any OpenAI-compatible /chat/completions endpoint: OpenAI itself, or a
+    # self-hosted/proxy server (vLLM, Ollama, LiteLLM, ...).
+    base_url: ""
+    api_key: ""
+    model: ""
+    http_timeout: 60s
+
+  langfuse:
+    # Optional: traces every LLM call (prompt, response, latency, token
+    # usage) to Langfuse for observability. Tracing is fire-and-forget —
+    # Langfuse being slow or unreachable never affects /threatmodel's
+    # actual result. Leave all three empty to disable.
+    host: ""
+    public_key: ""
+    secret_key: ""

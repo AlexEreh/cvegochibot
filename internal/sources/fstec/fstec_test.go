@@ -67,7 +67,7 @@ func TestFetchParsesExport(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p, err := New(srv.URL, 10*time.Second, "")
+	p, err := New(srv.URL, 10*time.Second, "", false)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -121,7 +121,7 @@ func TestFetchRejectsNonOKStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p, err := New(srv.URL, 5*time.Second, "")
+	p, err := New(srv.URL, 5*time.Second, "", false)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -131,7 +131,7 @@ func TestFetchRejectsNonOKStatus(t *testing.T) {
 }
 
 func TestNewRejectsMissingCACertFile(t *testing.T) {
-	if _, err := New("https://example.com/export.zip", time.Second, "/nonexistent/ca.pem"); err == nil {
+	if _, err := New("https://example.com/export.zip", time.Second, "/nonexistent/ca.pem", false); err == nil {
 		t.Fatal("expected error when extra CA cert file does not exist")
 	}
 }

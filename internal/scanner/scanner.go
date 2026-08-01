@@ -26,7 +26,7 @@ type Store interface {
 	// UpsertVulnerabilitySource and ListVulnerabilitySources maintain the
 	// cross-reference used to tell a scope which sources report a given
 	// GroupKey, so a notification can list all of them.
-	UpsertVulnerabilitySource(ctx context.Context, groupKey, source, vulnID, title, url, matchText string) error
+	UpsertVulnerabilitySource(ctx context.Context, groupKey, source, vulnID, title, url, matchText string, vulnUpdated time.Time) error
 	ListVulnerabilitySources(ctx context.Context, groupKey string) ([]models.Ref, error)
 }
 
@@ -34,7 +34,7 @@ type Store interface {
 // related lists every other source (if any) that reports the same
 // underlying vulnerability, known at the time of notifying.
 type Notifier interface {
-	Notify(ctx context.Context, chatID int64, topicID int, keyword string, v models.Vulnerability, related []models.Ref) error
+	Notify(ctx context.Context, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error
 }
 
 // Scanner periodically polls registered providers and dispatches
@@ -155,7 +155,7 @@ func (s *Scanner) pollProvider(ctx context.Context, p sources.Provider) {
 
 func (s *Scanner) notifyScope(ctx context.Context, scope models.Scope, vulns []models.Vulnerability) {
 	for _, v := range vulns {
-		keyword, matched := scope.Matches(v)
+		match, matched := scope.Matches(v)
 		if !matched {
 			continue
 		}
@@ -169,7 +169,7 @@ func (s *Scanner) notifyScope(ctx context.Context, scope models.Scope, vulns []m
 		// — this is what lets a single notification list every source
 		// that covers a vulnerability instead of sending one message per
 		// source.
-		if err := s.store.UpsertVulnerabilitySource(ctx, groupKey, v.Source, v.ID, v.Title, v.URL, v.MatchText()); err != nil {
+		if err := s.store.UpsertVulnerabilitySource(ctx, groupKey, v.Source, v.ID, v.Title, v.URL, v.MatchText(), v.Timestamp()); err != nil {
 			s.logger.Error("recording vulnerability source", "group_key", groupKey, "source", v.Source, "error", err)
 		}
 
@@ -205,7 +205,7 @@ func (s *Scanner) notifyScope(ctx context.Context, scope models.Scope, vulns []m
 			// without cross-reference links rather than dropping it.
 		}
 
-		if err := s.notifyWithRetry(ctx, scope.ChatID, scope.TopicID, keyword, v, related); err != nil {
+		if err := s.notifyWithRetry(ctx, scope.ChatID, scope.TopicID, match, v, related); err != nil {
 			// Since the provider cursor is only advanced after this whole
 			// batch is processed (see pollProvider), a source with a
 			// re-fetchable/overlapping window will offer this vulnerability
@@ -237,11 +237,11 @@ const (
 // more likely than a sustained one, and — for providers whose fetch cursor
 // strictly advances — a delivery that never succeeds this cycle may never
 // be re-offered at all (see pollProvider).
-func (s *Scanner) notifyWithRetry(ctx context.Context, chatID int64, topicID int, keyword string, v models.Vulnerability, related []models.Ref) error {
+func (s *Scanner) notifyWithRetry(ctx context.Context, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error {
 	var lastErr error
 	delay := s.notifyRetryDelay
 	for attempt := 1; attempt <= notifyMaxAttempts; attempt++ {
-		lastErr = s.notifier.Notify(ctx, chatID, topicID, keyword, v, related)
+		lastErr = s.notifier.Notify(ctx, chatID, topicID, match, v, related)
 		if lastErr == nil {
 			return nil
 		}

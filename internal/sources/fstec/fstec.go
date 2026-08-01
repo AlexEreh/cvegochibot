@@ -17,9 +17,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alexereshkin/cvegochibot/internal/models"
@@ -62,29 +64,50 @@ const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 
 // Provider fetches the full FSTEC BDU vulnerability database on every call.
 type Provider struct {
-	exportURL string
-	client    *http.Client
+	exportURL      string
+	client         *http.Client
+	transport      *http.Transport
+	fetchTrustedCA bool
+
+	// caMu guards the one-time (per process) attempt to fetch and pin the
+	// Russian Trusted CA chain. Fetch is only ever invoked sequentially for
+	// a given Provider (the scanner polls one source at a time on its own
+	// ticker), so this exists to make repeat Fetch calls idempotent rather
+	// than to guard against concurrent access.
+	caMu      sync.Mutex
+	caFetched bool
+	basePool  *x509.CertPool
 }
 
 // New builds an FSTEC BDU provider.
 //
 // bdu.fstec.ru's TLS certificate chains to a Russian national root CA that
-// is absent from most default trust stores. If extraCACertPath is set, its
-// PEM contents are added to the trusted pool for requests to this provider
-// only (the system trust store is still used for everything else); when
-// empty, only the system trust store is used and requests will fail if it
-// does not already carry that root.
-func New(exportURL string, downloadTimeout time.Duration, extraCACertPath string) (*Provider, error) {
+// is absent from most default trust stores. Two independent, combinable
+// ways to supply it:
+//
+//   - extraCACertPath points to an operator-supplied PEM file containing
+//     the CA certificate(s) — for deployments that can't or don't want to
+//     make outbound requests to Russian government infrastructure at
+//     runtime.
+//   - fetchTrustedCA, when true, downloads and pins the official root CA
+//     from the Ministry of Digital Development's distribution point by
+//     fingerprint, then discovers and cryptographically verifies the
+//     specific intermediate certificate currently signing exportURL's TLS
+//     chain (see discoverIntermediate) — self-healing across the
+//     intermediate being reissued, unlike pinning one static file for it.
+//
+// When neither is set, only the system trust store is used and requests
+// will fail if it does not already carry the relevant root.
+func New(exportURL string, downloadTimeout time.Duration, extraCACertPath string, fetchTrustedCA bool) (*Provider, error) {
 	if exportURL == "" {
 		exportURL = DefaultExportURL
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
 	if extraCACertPath != "" {
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
 		pemBytes, err := os.ReadFile(extraCACertPath) // #nosec G304 -- path is bot-operator config, not attacker-controlled input
 		if err != nil {
 			return nil, fmt.Errorf("fstec: reading extra CA cert %s: %w", extraCACertPath, err)
@@ -92,12 +115,17 @@ func New(exportURL string, downloadTimeout time.Duration, extraCACertPath string
 		if !pool.AppendCertsFromPEM(pemBytes) {
 			return nil, fmt.Errorf("fstec: no PEM certificates found in %s", extraCACertPath)
 		}
-		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
 
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+
 	return &Provider{
-		exportURL: exportURL,
-		client:    &http.Client{Timeout: downloadTimeout, Transport: transport},
+		exportURL:      exportURL,
+		client:         &http.Client{Timeout: downloadTimeout, Transport: transport},
+		transport:      transport,
+		fetchTrustedCA: fetchTrustedCA,
+		basePool:       pool,
 	}, nil
 }
 
@@ -107,8 +135,16 @@ func (p *Provider) Name() string { return name }
 // Fetch implements sources.Provider. state is unused (FSTEC BDU offers no
 // incremental filtering) and is echoed back unchanged.
 func (p *Provider) Fetch(ctx context.Context, state []byte) ([]models.Vulnerability, []byte, error) {
+	var caErr error
+	if p.fetchTrustedCA {
+		caErr = p.ensureTrustedCA(ctx)
+	}
+
 	path, err := p.download(ctx)
 	if err != nil {
+		if caErr != nil {
+			err = fmt.Errorf("%w (auto-fetching Russian Trusted CA also failed: %w)", err, caErr)
+		}
 		return nil, state, err
 	}
 	defer func() { _ = os.Remove(path) }()
@@ -118,6 +154,55 @@ func (p *Provider) Fetch(ctx context.Context, state []byte) ([]models.Vulnerabil
 		return nil, state, err
 	}
 	return vulns, state, nil
+}
+
+// ensureTrustedCA pins the Russian Trusted Root CA and the intermediate
+// currently signing p.exportURL's TLS chain into the provider's trust pool,
+// the first time it's called successfully; later calls are no-ops. Failures
+// are not cached, so a transient failure (e.g. a blip reaching the
+// Минцифры distribution point) is retried on the next poll instead of
+// permanently giving up for the process lifetime.
+func (p *Provider) ensureTrustedCA(ctx context.Context) error {
+	p.caMu.Lock()
+	defer p.caMu.Unlock()
+	if p.caFetched {
+		return nil
+	}
+
+	client := &http.Client{Timeout: aiaProbeTimeout}
+	root, err := fetchRussianTrustedRoot(ctx, client)
+	if err != nil {
+		return fmt.Errorf("fetching Russian Trusted Root CA: %w", err)
+	}
+
+	host, err := hostport(p.exportURL)
+	if err != nil {
+		return err
+	}
+	intermediate, err := discoverIntermediate(ctx, host, root)
+	if err != nil {
+		return fmt.Errorf("discovering issuing certificate for %s: %w", host, err)
+	}
+
+	pool := p.basePool.Clone()
+	pool.AddCert(root)
+	pool.AddCert(intermediate)
+	p.transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	p.caFetched = true
+	return nil
+}
+
+// hostport extracts "host:443" (or the URL's explicit port) from rawURL, so
+// discoverIntermediate probes the same host Fetch actually downloads from.
+func hostport(rawURL string) (string, error) {
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("fstec: parsing export URL %s: %w", rawURL, err)
+	}
+	if u.Port() != "" {
+		return u.Host, nil
+	}
+	return u.Hostname() + ":443", nil
 }
 
 func (p *Provider) download(ctx context.Context) (string, error) {

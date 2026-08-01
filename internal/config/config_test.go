@@ -27,6 +27,42 @@ func TestLoadDefaults(t *testing.T) {
 	if !cfg.Admin.RequireGroupAdmin {
 		t.Error("Admin.RequireGroupAdmin should default to true")
 	}
+	if cfg.ThreatModel.LLM.APIKey != "" || cfg.ThreatModel.LLM.BaseURL != "" || cfg.ThreatModel.LLM.Model != "" {
+		t.Errorf("ThreatModel.LLM = %+v, want empty (feature off) by default", cfg.ThreatModel.LLM)
+	}
+}
+
+func TestThreatModelEnvVars(t *testing.T) {
+	t.Setenv("BOT_TOKEN", "123456:fake-token")
+	t.Setenv("BOT_LLM_BASE_URL", "https://api.openai.com/v1")
+	t.Setenv("BOT_LLM_API_KEY", "sk-test")
+	t.Setenv("BOT_LLM_MODEL", "gpt-4o-mini")
+	t.Setenv("BOT_LANGFUSE_HOST", "https://cloud.langfuse.com")
+	t.Setenv("BOT_LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+	t.Setenv("BOT_LANGFUSE_SECRET_KEY", "sk-lf-test")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.ThreatModel.LLM.BaseURL != "https://api.openai.com/v1" {
+		t.Errorf("LLM.BaseURL = %q", cfg.ThreatModel.LLM.BaseURL)
+	}
+	if cfg.ThreatModel.LLM.APIKey != "sk-test" {
+		t.Errorf("LLM.APIKey = %q", cfg.ThreatModel.LLM.APIKey)
+	}
+	if cfg.ThreatModel.LLM.Model != "gpt-4o-mini" {
+		t.Errorf("LLM.Model = %q", cfg.ThreatModel.LLM.Model)
+	}
+	if cfg.ThreatModel.LangFuse.Host != "https://cloud.langfuse.com" {
+		t.Errorf("LangFuse.Host = %q", cfg.ThreatModel.LangFuse.Host)
+	}
+	if cfg.ThreatModel.LangFuse.PublicKey != "pk-lf-test" {
+		t.Errorf("LangFuse.PublicKey = %q", cfg.ThreatModel.LangFuse.PublicKey)
+	}
+	if cfg.ThreatModel.LangFuse.SecretKey != "sk-lf-test" {
+		t.Errorf("LangFuse.SecretKey = %q", cfg.ThreatModel.LangFuse.SecretKey)
+	}
 }
 
 func TestLoadMissingTokenFails(t *testing.T) {

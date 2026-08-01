@@ -77,7 +77,7 @@ func (f *fakeStore) ProviderLastRun(_ context.Context, source string) (time.Time
 	return f.lastRun[source], f.ran[source], nil
 }
 
-func (f *fakeStore) UpsertVulnerabilitySource(_ context.Context, groupKey, source, vulnID, title, url, _ string) error {
+func (f *fakeStore) UpsertVulnerabilitySource(_ context.Context, groupKey, source, vulnID, title, url, _ string, _ time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	refs := f.vulnSources[groupKey]
@@ -132,7 +132,7 @@ type fakeNotifier struct {
 	calls       int
 }
 
-func (n *fakeNotifier) Notify(_ context.Context, _ int64, _ int, _ string, v models.Vulnerability, related []models.Ref) error {
+func (n *fakeNotifier) Notify(_ context.Context, _ int64, _ int, _ models.MatchResult, v models.Vulnerability, related []models.Ref) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.calls++
@@ -171,6 +171,53 @@ func TestScannerMatchesAndNotifies(t *testing.T) {
 	}
 	if notifier.sent[0].ID != "CVE-2024-0001" {
 		t.Errorf("notified vuln ID = %q", notifier.sent[0].ID)
+	}
+}
+
+func TestScannerAppliesBlockSeverityThreshold(t *testing.T) {
+	store := newFakeStore()
+	store.scopes = []models.Scope{
+		{
+			ChatID:  1,
+			TopicID: 0,
+			// Default set matches "nginx" at any severity; a separate
+			// block also matches "nginx" but only at Critical — the
+			// point of this test is that the low-severity vuln below
+			// still gets through via the default set, and a second,
+			// high-severity vuln that ONLY the block's keyword covers
+			// (via a different product name) also gets through.
+			Keywords: []string{"nginx"},
+			Blocks: []models.Block{
+				{Name: "critical-only", Keywords: []string{"postgresql"}, MinSeverity: models.SeverityCritical},
+			},
+			Sources: map[string]time.Time{"nvd": time.Now()},
+		},
+	}
+
+	provider := &fakeProvider{name: "nvd", vulns: []models.Vulnerability{
+		{ID: "CVE-2024-0010", Source: "nvd", CVEID: "CVE-2024-0010", Title: "nginx low severity issue", CVSSScore: 2.0},
+		{ID: "CVE-2024-0011", Source: "nvd", CVEID: "CVE-2024-0011", Title: "postgresql issue", CVSSScore: 3.0},
+		{ID: "CVE-2024-0012", Source: "nvd", CVEID: "CVE-2024-0012", Title: "postgresql critical issue", CVSSScore: 9.8},
+	}}
+	notifier := &fakeNotifier{}
+
+	sc := New(store, newTestRegistry(provider), notifier, time.Hour, nil, nil)
+	sc.pollProvider(context.Background(), provider)
+
+	notifier.mu.Lock()
+	defer notifier.mu.Unlock()
+	if len(notifier.sent) != 2 {
+		t.Fatalf("got %d notifications, want 2 (the default-set nginx match regardless of severity, and the block match that meets its Critical threshold)", len(notifier.sent))
+	}
+	gotIDs := map[string]bool{notifier.sent[0].ID: true, notifier.sent[1].ID: true}
+	if !gotIDs["CVE-2024-0010"] {
+		t.Error("expected the low-severity nginx match via the default (unthresholded) keyword set")
+	}
+	if !gotIDs["CVE-2024-0012"] {
+		t.Error("expected the critical-severity postgresql match via the block")
+	}
+	if gotIDs["CVE-2024-0011"] {
+		t.Error("did not expect the low-severity postgresql match — it only matches the block, whose threshold (Critical) it doesn't meet")
 	}
 }
 

@@ -89,15 +89,15 @@ func (b *Bot) lookbackPageView(ctx context.Context, chatID int64, topicID, page 
 		return "", nil, err
 	}
 	if len(keywords) == 0 {
-		return "Ключевые слова не настроены. Добавьте их: /addkeyword nginx iptables nft", nil, nil
+		return "Ключевые слова не настроены. Добавьте их через /settings.", nil, nil
 	}
 
-	results, err := b.store.SearchVulnerabilities(ctx, keywords)
+	results, err := b.store.SearchVulnerabilities(ctx, chatID, topicID, keywords)
 	if err != nil {
 		return "", nil, err
 	}
 	if len(results) == 0 {
-		return "🔎 По вашим ключевым словам пока ничего не найдено.", nil, nil
+		return b.emptyLookbackText(ctx, chatID, topicID), nil, nil
 	}
 
 	totalPages := (len(results) + lookbackPageSize - 1) / lookbackPageSize
@@ -112,7 +112,8 @@ func (b *Bot) lookbackPageView(ctx context.Context, chatID int64, topicID, page 
 	end := min(start+lookbackPageSize, len(results))
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "🔎 Найдено по ключевым словам: <b>%d</b>\n\n", len(results))
+	fmt.Fprintf(&sb, "🔎 Найдено по ключевым словам: <b>%d</b>\n", len(results))
+	sb.WriteString("🔔 — уведомление уже приходило, 🚫 — в чёрном списке\n\n")
 	for _, r := range results[start:end] {
 		sb.WriteString(lookbackLine(r))
 	}
@@ -135,16 +136,49 @@ func (b *Bot) lookbackPageView(ctx context.Context, chatID int64, topicID, page 
 	return sb.String(), kb, nil
 }
 
-// lookbackLine renders one compact, single-line result: the ID as a link
-// (avoiding a separate URL line, to keep pages short) plus a truncated
-// title and the list of sources reporting it.
+// emptyLookbackText renders the "nothing found" message together with each
+// enabled source's poll status, so a scope with no history yet can tell
+// "sources haven't had a chance to run" and "a source is silently failing
+// every attempt" (e.g. FSTEC without its TLS root CA, see README) apart from
+// "they ran and genuinely found nothing" — a bare "nothing found" collapses
+// all three into one indistinguishable message.
+func (b *Bot) emptyLookbackText(ctx context.Context, chatID int64, topicID int) string {
+	base := "🔎 По вашим ключевым словам пока ничего не найдено."
+
+	names, err := b.store.ListSources(ctx, chatID, topicID)
+	if err != nil || len(names) == 0 {
+		return base
+	}
+
+	return base + "\n\nСтатус опроса включённых источников:\n" + b.providerStatusLines(ctx, names)
+}
+
+// lookbackLine renders one compact, single-line result: a marker for its
+// blacklist/notified status, the ID as a link (avoiding a separate URL
+// line, to keep pages short), its date, a truncated title, and the list of
+// sources reporting it.
 func lookbackLine(r models.LookbackResult) string {
 	id := html.EscapeString(r.GroupKey)
 	title := html.EscapeString(truncate(r.Title, 80))
-	sources := html.EscapeString(strings.Join(r.Sources, ", "))
+	sources := html.EscapeString(strings.Join(displaySourceNames(r.Sources), ", "))
+	date := ""
+	if !r.Updated.IsZero() {
+		date = " (" + r.Updated.Format("2006-01-02") + ")"
+	}
+
+	// Blacklisted takes priority over notified when showing why a match
+	// never (or won't again) produce a notification — that's the more
+	// actionable thing to know at a glance.
+	marker := "•"
+	switch {
+	case r.Blacklisted:
+		marker = "🚫"
+	case r.Notified:
+		marker = "🔔"
+	}
 
 	if r.URL != "" {
-		return fmt.Sprintf("• <a href=\"%s\">%s</a> — %s [%s]\n", html.EscapeString(r.URL), id, title, sources)
+		return fmt.Sprintf("%s <a href=\"%s\">%s</a>%s — %s [%s]\n", marker, html.EscapeString(r.URL), id, date, title, sources)
 	}
-	return fmt.Sprintf("• %s — %s [%s]\n", id, title, sources)
+	return fmt.Sprintf("%s %s%s — %s [%s]\n", marker, id, date, title, sources)
 }

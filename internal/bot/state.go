@@ -7,39 +7,77 @@ import "time"
 const pendingTTL = 5 * time.Minute
 
 // pendingKey identifies whose next plain-text message should be captured as
-// keyword input, scoped to a single user acting within a single chat/topic —
-// so one admin starting the "add keyword" flow can't have another admin's
-// unrelated message consumed by it.
-//
-// There is currently only one kind of pending action ("add keywords"), so
-// Bot.pending just maps a key to its expiry time; if a second kind is ever
-// needed, promote the value to a small struct then.
+// input for some pending action, scoped to a single user acting within a
+// single chat/topic — so one admin starting a flow can't have another
+// admin's unrelated message consumed by it.
 type pendingKey struct {
 	chatID  int64
 	topicID int
 	userID  int64
 }
 
-// setPending records that the next plain-text message from key should be
-// captured as keyword input.
-func (b *Bot) setPending(key pendingKey) {
-	b.pendingMu.Lock()
-	defer b.pendingMu.Unlock()
-	b.pending[key] = time.Now().Add(pendingTTL)
+// pendingKind identifies which flow a pending plain-text message answers,
+// so handlePendingText can dispatch to the right handler.
+type pendingKind int
+
+const (
+	pendingAddKeyword pendingKind = iota
+	pendingThreatModelDescription
+	pendingNewBlockName
+	// pendingBlockKeyword captures text to add as a keyword/phrase to an
+	// existing block — see pendingState.blockIndex for which one.
+	pendingBlockKeyword
+	// pendingBlacklistAdd captures text to add as blacklist terms for the
+	// scope — see handlePendingBlacklistAdd.
+	pendingBlacklistAdd
+)
+
+// pendingState is what Bot.pending maps a key to.
+type pendingState struct {
+	kind      pendingKind
+	expiresAt time.Time
+	// blockIndex identifies the target block by its position in that
+	// scope's ListBlocks result at the time the prompt was shown — same
+	// eventual-consistency tradeoff as keyword deletion by index
+	// elsewhere in this package. Only meaningful when kind ==
+	// pendingBlockKeyword.
+	blockIndex int
 }
 
-// takePending reports whether key has a pending, unexpired "add keywords"
-// action, consuming it either way (a lookup always clears the entry, so a
-// stale or expired one can't linger).
-func (b *Bot) takePending(key pendingKey) bool {
+// setPending records that the next plain-text message from key should be
+// captured as input for kind.
+func (b *Bot) setPending(key pendingKey, kind pendingKind) {
+	b.setPendingState(key, pendingState{kind: kind})
+}
+
+// setPendingBlockKeyword records that the next plain-text message from key
+// should be added as a keyword/phrase to the blockIndex'th block.
+func (b *Bot) setPendingBlockKeyword(key pendingKey, blockIndex int) {
+	b.setPendingState(key, pendingState{kind: pendingBlockKeyword, blockIndex: blockIndex})
+}
+
+func (b *Bot) setPendingState(key pendingKey, state pendingState) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
-	expiresAt, ok := b.pending[key]
+	state.expiresAt = time.Now().Add(pendingTTL)
+	b.pending[key] = state
+}
+
+// takePending reports key's pending, unexpired state (if any), consuming it
+// either way (a lookup always clears the entry, so a stale or expired one
+// can't linger).
+func (b *Bot) takePending(key pendingKey) (pendingState, bool) {
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	state, ok := b.pending[key]
 	if !ok {
-		return false
+		return pendingState{}, false
 	}
 	delete(b.pending, key)
-	return time.Now().Before(expiresAt)
+	if time.Now().After(state.expiresAt) {
+		return pendingState{}, false
+	}
+	return state, true
 }
 
 // clearPending drops any pending action for key without returning it. Used

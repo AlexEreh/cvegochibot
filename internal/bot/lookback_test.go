@@ -22,6 +22,9 @@ func TestLookbackPageViewNoKeywords(t *testing.T) {
 	if !strings.Contains(text, "не настроены") {
 		t.Errorf("text = %q, want a message about missing keywords", text)
 	}
+	if !strings.Contains(text, "/settings") {
+		t.Errorf("text = %q, want a hint pointing at /settings (keywords are button-only now)", text)
+	}
 }
 
 func TestLookbackPageViewNoResults(t *testing.T) {
@@ -39,6 +42,34 @@ func TestLookbackPageViewNoResults(t *testing.T) {
 	}
 	if !strings.Contains(text, "ничего не найдено") {
 		t.Errorf("text = %q, want a not-found message", text)
+	}
+}
+
+func TestLookbackPageViewNoResultsShowsSourceStatus(t *testing.T) {
+	b, store := testBot(t)
+	ctx := context.Background()
+	_ = store.AddKeyword(ctx, 1, 0, "nginx")
+	_ = store.AddSource(ctx, 1, 0, "nvd")
+	_ = store.AddSource(ctx, 1, 0, "fstec")
+	store.lastRun = map[string]time.Time{"nvd": time.Now().Add(-5 * time.Minute)}
+	// fstec left out of lastRun, simulating a source that has never
+	// completed a poll (e.g. silently failing every attempt).
+
+	text, kb, err := b.lookbackPageView(ctx, 1, 0, 0)
+	if err != nil {
+		t.Fatalf("lookbackPageView() error = %v", err)
+	}
+	if kb != nil {
+		t.Error("expected no keyboard when there are no results")
+	}
+	if !strings.Contains(text, "ничего не найдено") {
+		t.Errorf("text = %q, want a not-found message", text)
+	}
+	if !strings.Contains(text, "NVD") || !strings.Contains(text, "мин. назад") {
+		t.Errorf("text = %q, want nvd's poll status under its human-readable name", text)
+	}
+	if !strings.Contains(text, "БДУ ФСТЭК") || !strings.Contains(text, "ещё ни разу не опрошен") {
+		t.Errorf("text = %q, want fstec marked as never polled under its human-readable name", text)
 	}
 }
 
@@ -144,8 +175,8 @@ func TestLookbackLineEscapesHTMLAndLinksWhenURLPresent(t *testing.T) {
 	if !strings.HasPrefix(got, "• <a href=\"") {
 		t.Errorf("expected an HTML link when URL is present, got %q", got)
 	}
-	if !strings.Contains(got, "nvd, fstec") {
-		t.Errorf("expected sources list in output, got %q", got)
+	if !strings.Contains(got, "NVD, БДУ ФСТЭК") {
+		t.Errorf("expected human-readable sources list in output, got %q", got)
 	}
 }
 

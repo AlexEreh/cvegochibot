@@ -11,10 +11,12 @@ import (
 const maxDescriptionLength = 500
 
 // formatVulnerability renders v as an HTML-formatted Telegram message body.
-// related lists every other source known to also report the same
-// underlying vulnerability (v.Source itself excluded); when non-empty, it's
-// rendered as an "also see" cross-reference list at the end of the message.
-func formatVulnerability(keyword string, v models.Vulnerability, related []models.Ref) string {
+// match identifies which keyword (and, if any, which named block) caused
+// this notification. related lists every other source known to also report
+// the same underlying vulnerability (v.Source itself excluded); when
+// non-empty, it's rendered as an "also see" cross-reference list at the end
+// of the message.
+func formatVulnerability(match models.MatchResult, v models.Vulnerability, related []models.Ref) string {
 	var sb strings.Builder
 
 	fmt.Fprintf(&sb, "🛡 <b>%s</b>\n", html.EscapeString(v.ID))
@@ -22,8 +24,16 @@ func formatVulnerability(keyword string, v models.Vulnerability, related []model
 		fmt.Fprintf(&sb, "%s\n", html.EscapeString(truncate(v.Title, 200)))
 	}
 
-	fmt.Fprintf(&sb, "Источник: <b>%s</b> · совпадение по слову: <code>%s</code>\n",
-		html.EscapeString(strings.ToUpper(v.Source)), html.EscapeString(keyword))
+	sb.WriteString("Источник: ")
+	if v.URL != "" {
+		fmt.Fprintf(&sb, "<a href=\"%s\"><b>%s</b></a>", html.EscapeString(v.URL), html.EscapeString(displaySourceName(v.Source)))
+	} else {
+		fmt.Fprintf(&sb, "<b>%s</b>", html.EscapeString(displaySourceName(v.Source)))
+	}
+	if match.Block != "" {
+		fmt.Fprintf(&sb, " · блок: <code>%s</code>", html.EscapeString(match.Block))
+	}
+	fmt.Fprintf(&sb, " · совпадение по фразе: <code>%s</code>\n", html.EscapeString(match.Keyword))
 
 	if v.CVSSScore > 0 || v.Severity != "" {
 		fmt.Fprintf(&sb, "CVSS: <b>%.1f</b>", v.CVSSScore)
@@ -45,19 +55,57 @@ func formatVulnerability(keyword string, v models.Vulnerability, related []model
 		fmt.Fprintf(&sb, "\n%s\n", html.EscapeString(desc))
 	}
 
-	if v.URL != "" {
-		fmt.Fprintf(&sb, "\n%s", html.EscapeString(v.URL))
-	}
-
 	if others := otherSources(v.Source, related); len(others) > 0 {
 		lines := make([]string, 0, len(others))
 		for _, ref := range others {
-			lines = append(lines, fmt.Sprintf("• %s: %s", html.EscapeString(strings.ToUpper(ref.Source)), html.EscapeString(ref.URL)))
+			lines = append(lines, fmt.Sprintf("• %s: %s", html.EscapeString(displaySourceName(ref.Source)), html.EscapeString(ref.URL)))
 		}
 		fmt.Fprintf(&sb, "\n\nТакже упоминается в:\n%s", strings.Join(lines, "\n"))
 	}
 
 	return sb.String()
+}
+
+// Source registry names, as registered in internal/sources' provider
+// constructors (cmd/bot/main.go's buildRegistry) — duplicated here as
+// constants, rather than referencing each provider package's own
+// unexported name constant, since internal/bot only depends on the
+// sources.Provider interface, not any concrete provider type.
+const (
+	sourceNVD   = "nvd"
+	sourceFSTEC = "fstec"
+	sourceKEV   = "kev"
+	sourceGHSA  = "ghsa"
+)
+
+// displaySourceName maps a source's internal registry name (used in
+// config, commands, and callback_data) to a human-readable label for
+// anything shown to the user, instead of the bare lowercase registry key
+// (or, previously, an all-caps version of it — "FSTEC" reads far less
+// clearly than "БДУ ФСТЭК" to someone who didn't write this code).
+func displaySourceName(source string) string {
+	switch source {
+	case sourceNVD:
+		return "NVD"
+	case sourceFSTEC:
+		return "БДУ ФСТЭК"
+	case sourceKEV:
+		return "CISA KEV"
+	case sourceGHSA:
+		return "GHSA"
+	default:
+		return strings.ToUpper(source)
+	}
+}
+
+// displaySourceNames maps displaySourceName over sources, for rendering a
+// list (e.g. /lookback's per-result source list).
+func displaySourceNames(sources []string) []string {
+	out := make([]string, len(sources))
+	for i, s := range sources {
+		out[i] = displaySourceName(s)
+	}
+	return out
 }
 
 // otherSources returns related filtered to exclude source (the primary

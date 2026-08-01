@@ -16,6 +16,7 @@ import (
 
 	"github.com/alexereshkin/cvegochibot/internal/models"
 	"github.com/alexereshkin/cvegochibot/internal/sources"
+	"github.com/alexereshkin/cvegochibot/internal/threatmodel"
 )
 
 // Store is the persistence interface the bot depends on.
@@ -26,7 +27,46 @@ type Store interface {
 	AddSource(ctx context.Context, chatID int64, topicID int, source string) error
 	RemoveSource(ctx context.Context, chatID int64, topicID int, source string) (bool, error)
 	ListSources(ctx context.Context, chatID int64, topicID int) ([]string, error)
-	SearchVulnerabilities(ctx context.Context, keywords []string) ([]models.LookbackResult, error)
+	// SearchVulnerabilities backs /lookback: chatID/topicID are used to
+	// mark each result with whether this scope was already notified about
+	// it (LookbackResult.Notified) and whether it's currently blacklisted
+	// (LookbackResult.Blacklisted) — both alongside the group-key/keyword
+	// text search itself.
+	SearchVulnerabilities(ctx context.Context, chatID int64, topicID int, keywords []string) ([]models.LookbackResult, error)
+	// AddBlacklist, RemoveBlacklist, and ListBlacklist manage terms that
+	// suppress a notification entirely for a scope — see
+	// models.Scope.Blacklist / Scope.Matches.
+	AddBlacklist(ctx context.Context, chatID int64, topicID int, phrase string) error
+	RemoveBlacklist(ctx context.Context, chatID int64, topicID int, phrase string) (bool, error)
+	ListBlacklist(ctx context.Context, chatID int64, topicID int) ([]string, error)
+	// ProviderLastRun reports when source last completed a poll cycle
+	// (successful or not — see internal/scanner.Scanner.pollProvider,
+	// which only advances this after a Fetch succeeds), so commands can
+	// show *why* a source has contributed nothing yet: never polled, or
+	// polled but found no matches. Without this, a source silently and
+	// permanently failing (e.g. FSTEC's TLS root CA requirement, see
+	// README) looks identical to "hasn't had a chance to run yet".
+	ProviderLastRun(ctx context.Context, source string) (time.Time, bool, error)
+	// GetThreatProfile, SetThreatProfile, and DeleteThreatProfile persist
+	// the free-text description /threatmodel analyzes, so a chat/topic
+	// doesn't need to re-enter it on every regeneration.
+	GetThreatProfile(ctx context.Context, chatID int64, topicID int) (string, bool, error)
+	SetThreatProfile(ctx context.Context, chatID int64, topicID int, description string) error
+	DeleteThreatProfile(ctx context.Context, chatID int64, topicID int) (bool, error)
+	// GetScopeSeverity/SetScopeSeverity threshold the scope's default
+	// (unblocked) keyword set — see models.Vulnerability.MeetsThreshold.
+	GetScopeSeverity(ctx context.Context, chatID int64, topicID int) (models.SeverityLevel, error)
+	SetScopeSeverity(ctx context.Context, chatID int64, topicID int, level models.SeverityLevel) error
+	// AddBlock, DeleteBlock, SetBlockSeverity, AddBlockKeyword,
+	// RemoveBlockKeyword, and ListBlocks manage models.Block — named,
+	// independently-thresholded keyword groups layered on top of a
+	// scope's default keyword set.
+	AddBlock(ctx context.Context, chatID int64, topicID int, name string) error
+	DeleteBlock(ctx context.Context, chatID int64, topicID int, name string) (bool, error)
+	SetBlockSeverity(ctx context.Context, chatID int64, topicID int, name string, level models.SeverityLevel) (bool, error)
+	AddBlockKeyword(ctx context.Context, chatID int64, topicID int, name, keyword string) (bool, error)
+	RemoveBlockKeyword(ctx context.Context, chatID int64, topicID int, name, keyword string) (bool, error)
+	ListBlocks(ctx context.Context, chatID int64, topicID int) ([]models.Block, error)
 }
 
 // Bot wires together the Telegram connection, command handlers, and the
@@ -47,8 +87,20 @@ type Bot struct {
 	// explicitly sent to a different bot would still be executed here.
 	username string
 
+	// threatModel generates /threatmodel analyses. Nil when the feature
+	// isn't configured (see threatmodel.Generator.Configured) — handlers
+	// must check before use and reply that it's unavailable rather than
+	// panicking on a nil dereference.
+	threatModel *threatmodel.Generator
+
 	pendingMu sync.Mutex
-	pending   map[pendingKey]time.Time
+	pending   map[pendingKey]pendingState
+
+	// tmKeywords caches each scope's most recently generated /threatmodel
+	// keyword suggestions, so the "add as keywords" button doesn't need to
+	// round-trip the whole list through Telegram's ~64-byte callback_data.
+	tmKeywordsMu sync.Mutex
+	tmKeywords   map[scopeKey]tmKeywordsEntry
 }
 
 // Options configures a new Bot.
@@ -56,6 +108,12 @@ type Options struct {
 	Token             string
 	Debug             bool
 	RequireGroupAdmin bool
+	// ThreatModel, when non-nil and configured (see
+	// threatmodel.Generator.Configured), enables /threatmodel. Nil or
+	// unconfigured disables it; the command replies explaining how to set
+	// it up rather than being hidden, so an operator who hasn't configured
+	// it yet still discovers it exists.
+	ThreatModel *threatmodel.Generator
 }
 
 // New creates the Telegram bot, opens a long-polling update stream, and
@@ -94,7 +152,9 @@ func New(ctx context.Context, opts Options, store Store, registry *sources.Regis
 		requireGroupAdmin: opts.RequireGroupAdmin,
 		logger:            logger,
 		username:          me.Username,
-		pending:           make(map[pendingKey]time.Time),
+		threatModel:       opts.ThreatModel,
+		pending:           make(map[pendingKey]pendingState),
+		tmKeywords:        make(map[scopeKey]tmKeywordsEntry),
 	}
 	b.registerHandlers()
 
@@ -127,8 +187,8 @@ func (b *Bot) SetCommands(ctx context.Context) error {
 // the given chat, and to the given forum topic within it when topicID != 0.
 // related lists every other source (if any) known to also report the same
 // underlying vulnerability, rendered as "also see" cross-reference links.
-func (b *Bot) Notify(ctx context.Context, chatID int64, topicID int, keyword string, v models.Vulnerability, related []models.Ref) error {
-	msg := tu.Message(tu.ID(chatID), formatVulnerability(keyword, v, related)).
+func (b *Bot) Notify(ctx context.Context, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error {
+	msg := tu.Message(tu.ID(chatID), formatVulnerability(match, v, related)).
 		WithParseMode(telego.ModeHTML).
 		WithLinkPreviewOptions(&telego.LinkPreviewOptions{IsDisabled: true})
 	if topicID != 0 {
