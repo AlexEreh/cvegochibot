@@ -363,17 +363,6 @@ func (b *Bot) handleUnknownCommand(ctx *th.Context, m telego.Message) error {
 	return nil
 }
 
-func normalizeWords(words []string) []string {
-	out := make([]string, 0, len(words))
-	for _, w := range words {
-		w = strings.ToLower(strings.TrimSpace(w))
-		if w != "" {
-			out = append(out, w)
-		}
-	}
-	return out
-}
-
 // bulletList renders items as an HTML bullet list, one per line. Every item
 // is HTML-escaped: callers pass user-controlled text (keywords, source
 // names echoed back), and replies are always sent with ParseMode HTML.

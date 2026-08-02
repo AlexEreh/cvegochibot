@@ -1,0 +1,65 @@
+# Local test deployment — bot + a self-hosted Ollama instance for
+# /threatmodel, no external LLM API key needed. See README "Тестовое
+# развёртывание: Docker Compose + локальная LLM". Not the hardened
+# production path (see deploy/systemd/ for that).
+services:
+  bot:
+    build:
+      context: .
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+    environment:
+      # Required — a real @BotFather token. Put it in a .env file next to
+      # this compose file (BOT_TOKEN=...), which docker compose loads
+      # automatically; .env is already gitignored.
+      - BOT_TOKEN=${BOT_TOKEN:?set BOT_TOKEN in .env or the environment}
+    volumes:
+      - bot-data:/data
+      - ./config/config.docker.yaml:/etc/cvegochibot/config.yaml:ro
+    # Runs as root (see the Dockerfile's final stage — distroless's
+    # :nonroot needs /data pre-chowned, which a fresh named volume isn't).
+    # This container parses several external, less-trusted feeds
+    # (NVD/GHSA/FSTEC/KEV) and forwards vulnerability text into LLM
+    # prompts, so drop everything not actually needed (plain outbound HTTP
+    # + SQLite file I/O needs zero Linux capabilities) as a cheap
+    # compensating control while staying root — see README "Тестовое
+    # развёртывание" for the full tradeoff.
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      # `ollama list` is the bundled CLI talking to the server in the same
+      # container over localhost — succeeds only once serving is ready.
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  # One-shot: pulls the model config.docker.yaml's threatmodel.llm.model
+  # expects, then exits. Ollama doesn't auto-pull on first use, and a naive
+  # setup without this step would have /threatmodel fail on first run with
+  # a confusing "model not found" error. bot waits for this to exit 0
+  # before starting (see bot.depends_on above), so /threatmodel works from
+  # the first request instead of racing the (slow, multi-GB) download.
+  ollama-pull:
+    image: ollama/ollama:latest
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - OLLAMA_HOST=ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:3b}
+    entrypoint: ["/bin/sh", "-c", "ollama pull \"$$OLLAMA_MODEL\""]
+    restart: "no"
+
+volumes:
+  bot-data:
+  ollama-data:

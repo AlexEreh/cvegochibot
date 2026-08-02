@@ -1,0 +1,78 @@
+# Config for the docker-compose.yml test deployment. Points /threatmodel's
+# LLM client at the bundled Ollama service instead of a hosted API, and
+# stores the SQLite database on the named volume mounted at /data (see
+# docker-compose.yml). The bot token itself is NOT set here — it's supplied
+# via the BOT_TOKEN environment variable (docker-compose.yml passes it
+# through), same as any other deployment; see README "Быстрый старт".
+#
+# This file has no secrets and is safe to commit — unlike config/config.yaml
+# (gitignored), which is where a real token would normally live.
+
+telegram:
+  token: ""
+  debug: false
+
+storage:
+  path: "/data/bot.db"
+  retention: 4320h
+  housekeeping_interval: 24h
+
+scanner:
+  poll_interval: 15m
+  http_timeout: 20s
+
+digest:
+  interval: 24h
+
+sources:
+  nvd:
+    base_url: "https://services.nvd.nist.gov/rest/json/cves/2.0"
+    api_key: ""
+    results_per_page: 200
+
+  fstec:
+    export_url: "https://bdu.fstec.ru/files/documents/vulxml.zip"
+    refresh_interval: 24h
+    download_timeout: 5m
+    extra_ca_cert_path: ""
+    # bdu.fstec.ru's TLS chain needs a CA most default trust stores (this
+    # image's included) don't carry — fetch and pin it automatically rather
+    # than requiring a manually mounted cert file for a test deployment. See
+    # README "БДУ ФСТЭК и TLS".
+    fetch_trusted_ca: true
+
+  kev:
+    feed_url: "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+    refresh_interval: 6h
+    http_timeout: 30s
+
+  ghsa:
+    base_url: "https://api.github.com/advisories"
+    token: ""
+    refresh_interval: 30m
+    http_timeout: 20s
+
+log:
+  level: info
+
+admin:
+  require_group_admin: true
+
+threatmodel:
+  llm:
+    # ollama is the compose service name — resolved via the compose
+    # network's built-in DNS, not localhost. /v1 is Ollama's
+    # OpenAI-compatible endpoint prefix.
+    base_url: "http://ollama:11434/v1"
+    # Ollama's OpenAI-compat endpoint doesn't check this, but
+    # llm.Client.Configured() requires all three fields non-empty.
+    api_key: "ollama"
+    # Must match OLLAMA_MODEL in docker-compose.yml / .env (the model the
+    # ollama-pull service actually pulls) — see README.
+    model: "qwen2.5:3b"
+    http_timeout: 120s
+
+  langfuse:
+    host: ""
+    public_key: ""
+    secret_key: ""

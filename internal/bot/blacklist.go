@@ -14,6 +14,8 @@ import (
 	"github.com/mymmrac/telego"
 	th "github.com/mymmrac/telego/telegohandler"
 	tu "github.com/mymmrac/telego/telegoutil"
+
+	"github.com/alexereshkin/cvegochibot/internal/textutil"
 )
 
 const (
@@ -121,7 +123,7 @@ func (b *Bot) startBlacklistAdd(ctx context.Context, query telego.CallbackQuery,
 }
 
 func (b *Bot) handlePendingBlacklistAdd(ctx *th.Context, m telego.Message, key pendingKey) {
-	terms := normalizeWords(splitPhrases(m.Text))
+	terms := textutil.NormalizeWords(textutil.SplitPhrases(m.Text))
 	if len(terms) == 0 {
 		b.reply(ctx, m, "Не нашёл ни одного слова. Откройте /settings и попробуйте снова.")
 		return

@@ -31,19 +31,6 @@ func TestTopicIDOf(t *testing.T) {
 	}
 }
 
-func TestNormalizeWords(t *testing.T) {
-	got := normalizeWords([]string{" Nginx ", "IPTABLES", "", "  ", "nft"})
-	want := []string{"nginx", "iptables", "nft"}
-	if len(got) != len(want) {
-		t.Fatalf("normalizeWords() = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("normalizeWords()[%d] = %q, want %q", i, got[i], want[i])
-		}
-	}
-}
-
 func TestBulletList(t *testing.T) {
 	got := bulletList([]string{"nginx", "iptables"})
 	want := "• nginx\n• iptables"

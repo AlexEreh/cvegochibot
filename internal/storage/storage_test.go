@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -360,6 +361,9 @@ func TestListScopesPopulatesSeverityAndBlocks(t *testing.T) {
 		t.Fatalf("got %d scopes, want 1", len(scopes))
 	}
 	scope := scopes[0]
+	if scope.Platform != models.PlatformTelegram {
+		t.Errorf("scope.Platform = %q, want %q (chat ID 1 is a real Telegram-shaped ID, outside every reserved synthetic range)", scope.Platform, models.PlatformTelegram)
+	}
 	if scope.MinSeverity != models.SeverityHigh {
 		t.Errorf("scope.MinSeverity = %v, want SeverityHigh", scope.MinSeverity)
 	}
@@ -386,6 +390,225 @@ func TestListScopesPopulatesSeverityAndBlocks(t *testing.T) {
 	}
 	if !slices.Equal(scope.Blocks[0].Blacklist, []string{"block phrase"}) {
 		t.Errorf("block.Blacklist = %v, want [block phrase]", scope.Blocks[0].Blacklist)
+	}
+}
+
+// TestListScopesPopulatesPlatformForSyntheticChatID proves ListScopes
+// classifies a scope correctly whether its ChatID is a real Telegram ID or
+// a synthetic one from a non-Telegram platform's reserved range — the two
+// coexisting safely, with no schema-level "platform" column needed, is the
+// whole point of models.PlatformForChatID's design (see its doc comment).
+func TestListScopesPopulatesPlatformForSyntheticChatID(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	if err := store.AddKeyword(ctx, 1, 0, "nginx"); err != nil {
+		t.Fatal(err)
+	}
+	ircChatID, _, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformIRC, "#security", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddKeyword(ctx, ircChatID, 0, "apache"); err != nil {
+		t.Fatal(err)
+	}
+
+	scopes, err := store.ListScopes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scopes) != 2 {
+		t.Fatalf("got %d scopes, want 2", len(scopes))
+	}
+
+	byChatID := make(map[int64]models.Scope, len(scopes))
+	for _, sc := range scopes {
+		byChatID[sc.ChatID] = sc
+	}
+	if got := byChatID[1].Platform; got != models.PlatformTelegram {
+		t.Errorf("scope(chat_id=1).Platform = %q, want %q", got, models.PlatformTelegram)
+	}
+	if got := byChatID[ircChatID].Platform; got != models.PlatformIRC {
+		t.Errorf("scope(chat_id=%d).Platform = %q, want %q", ircChatID, got, models.PlatformIRC)
+	}
+}
+
+func TestGetOrCreateChannelIdentityMintsAndReuses(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	chatID1, topicID1, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformIRC, "#security", "")
+	if err != nil {
+		t.Fatalf("GetOrCreateChannelIdentity() error = %v", err)
+	}
+	if start, _ := models.ChatIDRangeStart(models.PlatformIRC); chatID1 < start || chatID1 >= start+models.ChatIDRangeWidth {
+		t.Errorf("chatID = %d, want it inside the IRC reserved range starting at %d", chatID1, start)
+	}
+	if topicID1 != 0 {
+		t.Errorf("topicID = %d, want 0 (IRC has no topic concept)", topicID1)
+	}
+
+	// Same native identifier again -> the exact same pair, not a new one.
+	chatID1Again, topicID1Again, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformIRC, "#security", "")
+	if err != nil {
+		t.Fatalf("GetOrCreateChannelIdentity() second call error = %v", err)
+	}
+	if chatID1Again != chatID1 || topicID1Again != topicID1 {
+		t.Errorf("second call returned (%d, %d), want the same (%d, %d) as the first", chatID1Again, topicID1Again, chatID1, topicID1)
+	}
+
+	// A different native identifier, same platform -> a different chat_id,
+	// still inside the platform's range.
+	chatID2, _, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformIRC, "#random", "")
+	if err != nil {
+		t.Fatalf("GetOrCreateChannelIdentity() for a second channel error = %v", err)
+	}
+	if chatID2 == chatID1 {
+		t.Error("two different native channel IDs minted the same chat_id")
+	}
+
+	// A different platform entirely -> a chat_id from a disjoint range.
+	chatID3, _, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformMattermost, "channel-id-abc123", "")
+	if err != nil {
+		t.Fatalf("GetOrCreateChannelIdentity() for a different platform error = %v", err)
+	}
+	if models.PlatformForChatID(chatID3) != models.PlatformMattermost {
+		t.Errorf("PlatformForChatID(%d) = %q, want %q", chatID3, models.PlatformForChatID(chatID3), models.PlatformMattermost)
+	}
+}
+
+// TestGetOrCreateChannelIdentityDifferentNativeTopicIDsMintDifferentChatIDs
+// locks in the actual (documented) behavior of the nativeTopicID parameter:
+// unlike Telegram's real forum topics (many topicIDs sharing one chatID),
+// two different nativeTopicIDs under the same nativeChannelID each mint
+// their own independent chatID, with topicID always 0 — see
+// GetOrCreateChannelIdentity's doc comment.
+func TestGetOrCreateChannelIdentityDifferentNativeTopicIDsMintDifferentChatIDs(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	chatID1, topicID1, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformMattermost, "channel-id-abc123", "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatID2, topicID2, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformMattermost, "channel-id-abc123", "thread-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if chatID1 == chatID2 {
+		t.Errorf("two different nativeTopicIDs under the same channel minted the same chat_id (%d) — want two independent chat_ids, per the current documented behavior", chatID1)
+	}
+	if topicID1 != 0 || topicID2 != 0 {
+		t.Errorf("topicIDs = (%d, %d), want (0, 0) — minted topic_id is always 0 regardless of nativeTopicID", topicID1, topicID2)
+	}
+}
+
+func TestGetOrCreateChannelIdentityCLIPlatform(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	chatID, topicID, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformCLI, "local-session", "")
+	if err != nil {
+		t.Fatalf("GetOrCreateChannelIdentity(PlatformCLI) error = %v", err)
+	}
+	if models.PlatformForChatID(chatID) != models.PlatformCLI {
+		t.Errorf("PlatformForChatID(%d) = %q, want %q", chatID, models.PlatformForChatID(chatID), models.PlatformCLI)
+	}
+	if topicID != 0 {
+		t.Errorf("topicID = %d, want 0", topicID)
+	}
+
+	// Reuses the same pair on a second call, same as every other platform.
+	chatID2, topicID2, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformCLI, "local-session", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chatID2 != chatID || topicID2 != topicID {
+		t.Errorf("second call returned (%d, %d), want the same (%d, %d) as the first", chatID2, topicID2, chatID, topicID)
+	}
+}
+
+// TestGetOrCreateChannelIdentityRangeExhausted seeds a row at the last
+// chat_id of the IRC range directly (minting the full 1e17-wide range for
+// real would make this test impractically slow) to prove the exhaustion
+// guard actually fires at the right boundary instead of silently
+// overrunning into Mattermost's adjacent range.
+func TestGetOrCreateChannelIdentityRangeExhausted(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	lastValidChatID := models.IRCChatIDRangeStart + models.ChatIDRangeWidth - 1
+	if _, err := store.db.ExecContext(ctx,
+		`INSERT INTO platform_channels (platform, native_channel_id, native_topic_id, chat_id, topic_id) VALUES (?, ?, '', ?, 0)`,
+		models.PlatformIRC, "#already-at-the-boundary", lastValidChatID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformIRC, "#one-too-many", "")
+	if err == nil {
+		t.Fatal("GetOrCreateChannelIdentity() error = nil, want an error once the IRC range is exhausted")
+	}
+	if !strings.Contains(err.Error(), "exhausted") {
+		t.Errorf("GetOrCreateChannelIdentity() error = %q, want it to mention the range being exhausted", err)
+	}
+
+	// Must not have leaked a row for the failed mint, and must not have
+	// overrun into Mattermost's adjacent range.
+	var count int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM platform_channels WHERE native_channel_id = '#one-too-many'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Errorf("a failed mint left %d row(s) behind, want 0", count)
+	}
+}
+
+func TestGetOrCreateChannelIdentityRejectsTelegramAndUnknownPlatforms(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	for _, platform := range []string{models.PlatformTelegram, "not-a-real-platform"} {
+		if _, _, err := store.GetOrCreateChannelIdentity(ctx, platform, "whatever", ""); err == nil {
+			t.Errorf("GetOrCreateChannelIdentity(platform=%q) error = nil, want an error (no reserved range for it)", platform)
+		}
+	}
+}
+
+func TestNativeChannelForChatIDRoundTrips(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	chatID, topicID, err := store.GetOrCreateChannelIdentity(ctx, models.PlatformMattermost, "channel-id-abc123", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ci, ok, err := store.NativeChannelForChatID(ctx, chatID, topicID)
+	if err != nil {
+		t.Fatalf("NativeChannelForChatID() error = %v", err)
+	}
+	if !ok {
+		t.Fatal("NativeChannelForChatID() ok = false, want true for a chat_id minted by GetOrCreateChannelIdentity")
+	}
+	want := ChannelIdentity{Platform: models.PlatformMattermost, NativeChannelID: "channel-id-abc123", NativeTopicID: ""}
+	if ci != want {
+		t.Errorf("NativeChannelForChatID() = %+v, want %+v", ci, want)
+	}
+}
+
+func TestNativeChannelForChatIDUnknownReturnsFalse(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	// A real Telegram chat ID never has a platform_channels row.
+	_, ok, err := store.NativeChannelForChatID(ctx, 12345, 0)
+	if err != nil {
+		t.Fatalf("NativeChannelForChatID() error = %v", err)
+	}
+	if ok {
+		t.Error("NativeChannelForChatID() ok = true for a real Telegram chat ID, want false")
 	}
 }
 
@@ -740,6 +963,9 @@ func TestDigestQueueLifecycle(t *testing.T) {
 	}
 	if len(scopes) != 1 || scopes[0].ChatID != 1 || scopes[0].TopicID != 0 {
 		t.Fatalf("ListDigestScopes() = %+v, want exactly [{1 0}]", scopes)
+	}
+	if scopes[0].Platform != models.PlatformTelegram {
+		t.Errorf("ListDigestScopes()[0].Platform = %q, want %q", scopes[0].Platform, models.PlatformTelegram)
 	}
 
 	entries, err := store.ListDigestQueue(ctx, 1, 0)

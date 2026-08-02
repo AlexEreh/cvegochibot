@@ -192,6 +192,26 @@ CREATE TABLE IF NOT EXISTS threat_profiles (
 	updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	PRIMARY KEY (chat_id, topic_id)
 );
+
+-- platform_channels maps a non-Telegram platform's own native channel
+-- identifier (e.g. an IRC channel name, a Mattermost channel ID) to a
+-- synthetic (chat_id, topic_id) pair from that platform's reserved ID range
+-- (see models.PlatformForChatID) — every other table in this schema then
+-- uses that synthetic pair exactly like a real Telegram chat/topic, with no
+-- schema changes of their own needed. Telegram itself never has a row here:
+-- its native chat_id/topic_id already are the right shape and are used
+-- directly. See storage.Store.GetOrCreateChannelIdentity /
+-- NativeChannelForChatID, the only two methods that touch this table.
+CREATE TABLE IF NOT EXISTS platform_channels (
+	platform          TEXT NOT NULL,
+	native_channel_id TEXT NOT NULL,
+	native_topic_id   TEXT NOT NULL DEFAULT '',
+	chat_id           INTEGER NOT NULL,
+	topic_id          INTEGER NOT NULL DEFAULT 0,
+	created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (platform, native_channel_id, native_topic_id),
+	UNIQUE (chat_id, topic_id)
+);
 `
 
 // Column and table names reused across multiple migrations entries below —
@@ -1016,6 +1036,7 @@ func (s *Store) ListScopes(ctx context.Context) ([]models.Scope, error) {
 		scopes = append(scopes, models.Scope{
 			ChatID:            k.chatID,
 			TopicID:           k.topicID,
+			Platform:          models.PlatformForChatID(k.chatID),
 			Keywords:          kws,
 			MinSeverity:       minSeverity,
 			InstantDisabled:   instantDisabled,
@@ -1170,6 +1191,7 @@ func (s *Store) ListDigestScopes(ctx context.Context) ([]models.ScopeKey, error)
 		if err := rows.Scan(&k.ChatID, &k.TopicID); err != nil {
 			return nil, fmt.Errorf("storage: scanning digest scope: %w", err)
 		}
+		k.Platform = models.PlatformForChatID(k.ChatID)
 		keys = append(keys, k)
 	}
 	if err := rows.Err(); err != nil {
@@ -1294,6 +1316,109 @@ func (s *Store) ClearScope(ctx context.Context, chatID int64, topicID int) error
 		}
 	}
 	return tx.Commit()
+}
+
+// ChannelIdentity is a non-Telegram platform's own native channel/topic
+// identifiers, as returned by NativeChannelForChatID.
+type ChannelIdentity struct {
+	Platform        string
+	NativeChannelID string
+	NativeTopicID   string
+}
+
+// GetOrCreateChannelIdentity resolves a non-Telegram platform's native
+// channel identifier (e.g. an IRC channel name, a Mattermost channel ID) —
+// plus an optional native topic/thread identifier, "" if the platform has
+// none — to a synthetic (chatID, topicID) pair from that platform's
+// reserved ID range (see models.PlatformForChatID), minting one on first
+// use. Calling this again for the same (platform, nativeChannelID,
+// nativeTopicID) always returns the same pair.
+//
+// Every other Store method then works with the returned chatID/topicID
+// exactly as it would a real Telegram chat/topic — but note this does NOT
+// mirror Telegram's forum-topic shape, where many topicIDs share one
+// chatID: every distinct (platform, nativeChannelID, nativeTopicID) triple
+// mints its own independent chatID, with topicID always 0. As of this
+// writing every planned caller only ever passes nativeTopicID="" (see the
+// architecture plan's decision on Mattermost being channel-scoped only for
+// its MVP, and IRC having no topic concept at all) — nativeTopicID exists
+// in this signature for a future platform that might need it, but that
+// future design isn't decided yet, so don't assume today's "new chatID per
+// topic" behavior is the final word on how such a platform's topics would
+// be modeled.
+//
+// platform must be one of the constants models.ChatIDRangeStart recognizes
+// (anything but models.PlatformTelegram, which never needs a synthetic
+// identity — its own native chat_id/topic_id are used directly).
+func (s *Store) GetOrCreateChannelIdentity(ctx context.Context, platform, nativeChannelID, nativeTopicID string) (int64, int, error) {
+	rangeStart, ok := models.ChatIDRangeStart(platform)
+	if !ok {
+		return 0, 0, fmt.Errorf("storage: no reserved ChatID range for platform %q", platform)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("storage: starting transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var chatID int64
+	var topicID int
+	err = tx.QueryRowContext(ctx,
+		`SELECT chat_id, topic_id FROM platform_channels WHERE platform = ? AND native_channel_id = ? AND native_topic_id = ?`,
+		platform, nativeChannelID, nativeTopicID,
+	).Scan(&chatID, &topicID)
+	if err == nil {
+		return chatID, topicID, tx.Commit()
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, fmt.Errorf("storage: looking up channel identity: %w", err)
+	}
+
+	var maxChatID sql.NullInt64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT MAX(chat_id) FROM platform_channels WHERE chat_id >= ? AND chat_id < ?`,
+		rangeStart, rangeStart+models.ChatIDRangeWidth,
+	).Scan(&maxChatID); err != nil {
+		return 0, 0, fmt.Errorf("storage: allocating channel identity: %w", err)
+	}
+	chatID = rangeStart
+	if maxChatID.Valid {
+		chatID = maxChatID.Int64 + 1
+	}
+	if chatID >= rangeStart+models.ChatIDRangeWidth {
+		return 0, 0, fmt.Errorf("storage: platform %q's reserved ChatID range is exhausted", platform)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO platform_channels (platform, native_channel_id, native_topic_id, chat_id, topic_id) VALUES (?, ?, ?, ?, 0)`,
+		platform, nativeChannelID, nativeTopicID, chatID,
+	); err != nil {
+		return 0, 0, fmt.Errorf("storage: recording channel identity: %w", err)
+	}
+
+	return chatID, 0, tx.Commit()
+}
+
+// NativeChannelForChatID reverse-looks-up a synthetic (chatID, topicID)
+// minted by GetOrCreateChannelIdentity back to the native platform/channel/
+// topic identifiers it was minted from — used by a non-Telegram frontend to
+// know where to actually deliver a notification addressed to that pair.
+// Reports false if chatID/topicID was never minted this way (in particular,
+// always false for a real Telegram chat ID).
+func (s *Store) NativeChannelForChatID(ctx context.Context, chatID int64, topicID int) (ChannelIdentity, bool, error) {
+	var ci ChannelIdentity
+	err := s.db.QueryRowContext(ctx,
+		`SELECT platform, native_channel_id, native_topic_id FROM platform_channels WHERE chat_id = ? AND topic_id = ?`,
+		chatID, topicID,
+	).Scan(&ci.Platform, &ci.NativeChannelID, &ci.NativeTopicID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ChannelIdentity{}, false, nil
+	}
+	if err != nil {
+		return ChannelIdentity{}, false, fmt.Errorf("storage: looking up native channel: %w", err)
+	}
+	return ci, true, nil
 }
 
 // Prune deletes bookkeeping rows older than cutoff from

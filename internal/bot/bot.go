@@ -207,7 +207,16 @@ func (b *Bot) SetCommands(ctx context.Context) error {
 // the given chat, and to the given forum topic within it when topicID != 0.
 // related lists every other source (if any) known to also report the same
 // underlying vulnerability, rendered as "also see" cross-reference links.
-func (b *Bot) Notify(ctx context.Context, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error {
+// platform must be models.PlatformTelegram — Bot is a Telegram-only
+// Notifier; a future multi-platform router (see internal/scanner.Notifier's
+// doc comment) is what's responsible for never routing another platform's
+// scope here, and this check is what catches it loudly if it ever does,
+// rather than silently calling Telegram's API with a chatID that was never
+// a real Telegram chat.
+func (b *Bot) Notify(ctx context.Context, platform string, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error {
+	if platform != models.PlatformTelegram {
+		return fmt.Errorf("bot: Notify called for platform %q, want %q", platform, models.PlatformTelegram)
+	}
 	msg := tu.Message(tu.ID(chatID), formatVulnerability(match, v, related)).
 		WithParseMode(telego.ModeHTML).
 		WithLinkPreviewOptions(&telego.LinkPreviewOptions{IsDisabled: true})
@@ -222,8 +231,12 @@ func (b *Bot) Notify(ctx context.Context, chatID int64, topicID int, match model
 // batch of vulnerabilities accumulated for a scope's digest (see
 // Scanner.RunDigest) as one or more messages — chunked (see formatDigest)
 // since a broad digest keyword/block could accumulate more entries than a
-// single Telegram message allows.
-func (b *Bot) NotifyDigest(ctx context.Context, chatID int64, topicID int, entries []models.DigestEntry) error {
+// single Telegram message allows. platform must be models.PlatformTelegram —
+// see Notify's doc comment.
+func (b *Bot) NotifyDigest(ctx context.Context, platform string, chatID int64, topicID int, entries []models.DigestEntry) error {
+	if platform != models.PlatformTelegram {
+		return fmt.Errorf("bot: NotifyDigest called for platform %q, want %q", platform, models.PlatformTelegram)
+	}
 	chunks := chunkDigestEntries(entries)
 	for i, chunk := range chunks {
 		msg := tu.Message(tu.ID(chatID), formatDigest(chunk, i+1, len(chunks), len(entries))).

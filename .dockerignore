@@ -1,0 +1,17 @@
+.git/
+.github/
+.claude/
+bin/
+dist/
+data/
+*.db
+*.db-shm
+*.db-wal
+config/config.yaml
+config/config.yml
+*.local.yaml
+*.local.yml
+.env
+*.test
+*.out
+coverage.*

@@ -1,4 +1,4 @@
-package bot
+package textutil
 
 import (
 	"reflect"
@@ -27,10 +27,23 @@ func TestSplitPhrases(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := splitPhrases(tt.input)
+			got := SplitPhrases(tt.input)
 			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("splitPhrases(%q) = %#v, want %#v", tt.input, got, tt.want)
+				t.Errorf("SplitPhrases(%q) = %#v, want %#v", tt.input, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestNormalizeWords(t *testing.T) {
+	got := NormalizeWords([]string{" Nginx ", "IPTABLES", "", "  ", "nft"})
+	want := []string{"nginx", "iptables", "nft"}
+	if len(got) != len(want) {
+		t.Fatalf("NormalizeWords() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("NormalizeWords()[%d] = %q, want %q", i, got[i], want[i])
+		}
 	}
 }

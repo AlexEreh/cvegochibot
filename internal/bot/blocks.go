@@ -20,6 +20,7 @@ import (
 	tu "github.com/mymmrac/telego/telegoutil"
 
 	"github.com/alexereshkin/cvegochibot/internal/models"
+	"github.com/alexereshkin/cvegochibot/internal/textutil"
 )
 
 const (
@@ -520,7 +521,7 @@ func (b *Bot) handlePendingBlockKeyword(ctx *th.Context, m telego.Message, key p
 		return
 	}
 
-	words := normalizeWords(splitPhrases(m.Text))
+	words := textutil.NormalizeWords(textutil.SplitPhrases(m.Text))
 	if len(words) == 0 {
 		b.reply(ctx, m, "Не нашёл ни одного слова. Откройте /settings и попробуйте снова.")
 		return
@@ -789,7 +790,7 @@ func (b *Bot) handlePendingBlockBlacklistAdd(ctx *th.Context, m telego.Message, 
 		return
 	}
 
-	terms := normalizeWords(splitPhrases(m.Text))
+	terms := textutil.NormalizeWords(textutil.SplitPhrases(m.Text))
 	if len(terms) == 0 {
 		b.reply(ctx, m, "Не нашёл ни одного слова. Откройте /settings и попробуйте снова.")
 		return

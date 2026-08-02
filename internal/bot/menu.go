@@ -19,6 +19,8 @@ import (
 	"github.com/mymmrac/telego"
 	th "github.com/mymmrac/telego/telegohandler"
 	tu "github.com/mymmrac/telego/telegoutil"
+
+	"github.com/alexereshkin/cvegochibot/internal/textutil"
 )
 
 const (
@@ -596,7 +598,7 @@ func (b *Bot) handlePendingMessage(ctx *th.Context, m telego.Message) error {
 }
 
 func (b *Bot) handlePendingAddKeyword(ctx *th.Context, m telego.Message, key pendingKey) {
-	words := normalizeWords(splitPhrases(m.Text))
+	words := textutil.NormalizeWords(textutil.SplitPhrases(m.Text))
 	if len(words) == 0 {
 		b.reply(ctx, m, "Не нашёл ни одного слова. Откройте /settings и попробуйте снова.")
 		return

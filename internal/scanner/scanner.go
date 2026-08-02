@@ -47,10 +47,15 @@ type Store interface {
 // batched (NotifyDigest, for models.TierDigest matches accumulated since the
 // last digest — see Scanner.RunDigest). related lists every other source
 // (if any) that reports the same underlying vulnerability, known at the
-// time of notifying.
+// time of notifying. platform (see models.PlatformForChatID) identifies
+// which frontend chatID/topicID actually belongs to — a single Notifier
+// implementing multiple platforms (or a router dispatching to one
+// implementation per platform) uses it to know where/how to actually
+// deliver the message; an implementation backing only one platform may
+// ignore it.
 type Notifier interface {
-	Notify(ctx context.Context, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error
-	NotifyDigest(ctx context.Context, chatID int64, topicID int, entries []models.DigestEntry) error
+	Notify(ctx context.Context, platform string, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error
+	NotifyDigest(ctx context.Context, platform string, chatID int64, topicID int, entries []models.DigestEntry) error
 }
 
 // Scanner periodically polls registered providers and dispatches
@@ -241,7 +246,7 @@ func (s *Scanner) notifyScope(ctx context.Context, scope models.Scope, vulns []m
 			// without cross-reference links rather than dropping it.
 		}
 
-		if err := s.notifyWithRetry(ctx, scope.ChatID, scope.TopicID, match, v, related); err != nil {
+		if err := s.notifyWithRetry(ctx, scope.Platform, scope.ChatID, scope.TopicID, match, v, related); err != nil {
 			// Since the provider cursor is only advanced after this whole
 			// batch is processed (see pollProvider), a source with a
 			// re-fetchable/overlapping window will offer this vulnerability
@@ -306,7 +311,7 @@ func (s *Scanner) sendDueDigests(ctx context.Context) {
 			continue
 		}
 
-		if err := s.notifier.NotifyDigest(ctx, sc.ChatID, sc.TopicID, entries); err != nil {
+		if err := s.notifier.NotifyDigest(ctx, sc.Platform, sc.ChatID, sc.TopicID, entries); err != nil {
 			s.logger.Error("sending digest: queue kept intact, will retry next cycle", "chat_id", sc.ChatID, "topic_id", sc.TopicID, "count", len(entries), "error", err)
 			continue
 		}
@@ -340,11 +345,11 @@ const (
 // more likely than a sustained one, and — for providers whose fetch cursor
 // strictly advances — a delivery that never succeeds this cycle may never
 // be re-offered at all (see pollProvider).
-func (s *Scanner) notifyWithRetry(ctx context.Context, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error {
+func (s *Scanner) notifyWithRetry(ctx context.Context, platform string, chatID int64, topicID int, match models.MatchResult, v models.Vulnerability, related []models.Ref) error {
 	var lastErr error
 	delay := s.notifyRetryDelay
 	for attempt := 1; attempt <= notifyMaxAttempts; attempt++ {
-		lastErr = s.notifier.Notify(ctx, chatID, topicID, match, v, related)
+		lastErr = s.notifier.Notify(ctx, platform, chatID, topicID, match, v, related)
 		if lastErr == nil {
 			return nil
 		}

@@ -130,6 +130,12 @@ func (f *fakeStore) ListDigestScopes(context.Context) ([]models.ScopeKey, error)
 	var out []models.ScopeKey
 	for k, entries := range f.digestQueue {
 		if len(entries) > 0 {
+			// Mirrors storage.Store.ListDigestScopes: Platform is derived
+			// from ChatID (see models.PlatformForChatID), not stored
+			// independently — so digestQueue's keys stay ChatID/TopicID
+			// only everywhere else in this fake, exactly like the real
+			// digest_queue table's actual key shape.
+			k.Platform = models.PlatformForChatID(k.ChatID)
 			out = append(out, k)
 		}
 	}
@@ -193,25 +199,27 @@ func (p *fakeProvider) Fetch(_ context.Context, state []byte) ([]models.Vulnerab
 
 // digestCall is one recorded NotifyDigest invocation.
 type digestCall struct {
-	chatID  int64
-	topicID int
-	entries []models.DigestEntry
+	platform string
+	chatID   int64
+	topicID  int
+	entries  []models.DigestEntry
 }
 
 type fakeNotifier struct {
-	mu          sync.Mutex
-	sent        []models.Vulnerability
-	sentRelated [][]models.Ref // parallel to sent, by index
-	err         error          // if set, every call fails with this error
-	failFirstN  int            // if set, the first N calls fail, then calls succeed
-	calls       int
+	mu            sync.Mutex
+	sent          []models.Vulnerability
+	sentRelated   [][]models.Ref // parallel to sent, by index
+	sentPlatforms []string       // parallel to sent, by index
+	err           error          // if set, every call fails with this error
+	failFirstN    int            // if set, the first N calls fail, then calls succeed
+	calls         int
 
 	sentDigests []digestCall
 	digestErr   error // if set, every NotifyDigest call fails with this
 	digestCalls int
 }
 
-func (n *fakeNotifier) Notify(_ context.Context, _ int64, _ int, _ models.MatchResult, v models.Vulnerability, related []models.Ref) error {
+func (n *fakeNotifier) Notify(_ context.Context, platform string, _ int64, _ int, _ models.MatchResult, v models.Vulnerability, related []models.Ref) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.calls++
@@ -223,17 +231,18 @@ func (n *fakeNotifier) Notify(_ context.Context, _ int64, _ int, _ models.MatchR
 	}
 	n.sent = append(n.sent, v)
 	n.sentRelated = append(n.sentRelated, related)
+	n.sentPlatforms = append(n.sentPlatforms, platform)
 	return nil
 }
 
-func (n *fakeNotifier) NotifyDigest(_ context.Context, chatID int64, topicID int, entries []models.DigestEntry) error {
+func (n *fakeNotifier) NotifyDigest(_ context.Context, platform string, chatID int64, topicID int, entries []models.DigestEntry) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.digestCalls++
 	if n.digestErr != nil {
 		return n.digestErr
 	}
-	n.sentDigests = append(n.sentDigests, digestCall{chatID: chatID, topicID: topicID, entries: entries})
+	n.sentDigests = append(n.sentDigests, digestCall{platform: platform, chatID: chatID, topicID: topicID, entries: entries})
 	return nil
 }
 
@@ -261,6 +270,31 @@ func TestScannerMatchesAndNotifies(t *testing.T) {
 	}
 	if notifier.sent[0].ID != "CVE-2024-0001" {
 		t.Errorf("notified vuln ID = %q", notifier.sent[0].ID)
+	}
+}
+
+// TestNotifyScopePassesPlatformThrough proves the Platform on a
+// models.Scope (as populated by storage.Store.ListScopes — see
+// models.PlatformForChatID) reaches Notify unchanged, which is what lets a
+// future multi-platform Notifier route the call to the right backend.
+func TestNotifyScopePassesPlatformThrough(t *testing.T) {
+	store := newFakeStore()
+	store.scopes = []models.Scope{
+		{ChatID: models.IRCChatIDRangeStart, TopicID: 0, Platform: models.PlatformIRC, Keywords: []string{"nginx"}, Sources: map[string]time.Time{"nvd": time.Now()}},
+	}
+
+	provider := &fakeProvider{name: "nvd", vulns: []models.Vulnerability{
+		{ID: "CVE-2024-0001", Source: "nvd", CVEID: "CVE-2024-0001", Title: "nginx issue", Description: "buffer overflow"},
+	}}
+	notifier := &fakeNotifier{}
+	sc := New(store, newTestRegistry(provider), notifier, time.Hour, nil, nil)
+
+	sc.pollProvider(context.Background(), provider)
+
+	notifier.mu.Lock()
+	defer notifier.mu.Unlock()
+	if len(notifier.sentPlatforms) != 1 || notifier.sentPlatforms[0] != models.PlatformIRC {
+		t.Errorf("sentPlatforms = %v, want [%q]", notifier.sentPlatforms, models.PlatformIRC)
 	}
 }
 
@@ -630,6 +664,28 @@ func TestSendDueDigestsSendsAndClearsQueue(t *testing.T) {
 	}
 }
 
+// TestSendDueDigestsPassesPlatformThrough is NotifyDigest's counterpart to
+// TestNotifyScopePassesPlatformThrough: ListDigestScopes derives Platform
+// from ChatID the same way ListScopes does (see models.PlatformForChatID),
+// and sendDueDigests must thread it through to NotifyDigest unchanged.
+func TestSendDueDigestsPassesPlatformThrough(t *testing.T) {
+	store := newFakeStore()
+	store.digestQueue[models.ScopeKey{ChatID: models.MattermostChatIDRangeStart, TopicID: 0}] = []models.DigestEntry{
+		{GroupKey: "CVE-2024-0001", Title: "nginx issue", Keyword: "nginx"},
+	}
+	notifier := &fakeNotifier{}
+	sc := New(store, newTestRegistry(&fakeProvider{name: "nvd"}), notifier, time.Hour, nil, nil)
+
+	sc.sendDueDigests(context.Background())
+
+	if notifier.digestCalls != 1 {
+		t.Fatalf("NotifyDigest called %d times, want 1", notifier.digestCalls)
+	}
+	if got := notifier.sentDigests[0].platform; got != models.PlatformMattermost {
+		t.Errorf("NotifyDigest called with platform %q, want %q", got, models.PlatformMattermost)
+	}
+}
+
 // concurrentQueueingNotifier simulates the real race sendDueDigests must
 // survive: the scanner's poll loop runs as an independent goroutine and can
 // queue a new digest item for the same scope at any time, including while a
@@ -642,11 +698,11 @@ type concurrentQueueingNotifier struct {
 	concurrentItem models.DigestEntry
 }
 
-func (n *concurrentQueueingNotifier) Notify(context.Context, int64, int, models.MatchResult, models.Vulnerability, []models.Ref) error {
+func (n *concurrentQueueingNotifier) Notify(context.Context, string, int64, int, models.MatchResult, models.Vulnerability, []models.Ref) error {
 	return nil
 }
 
-func (n *concurrentQueueingNotifier) NotifyDigest(ctx context.Context, chatID int64, topicID int, _ []models.DigestEntry) error {
+func (n *concurrentQueueingNotifier) NotifyDigest(ctx context.Context, _ string, chatID int64, topicID int, _ []models.DigestEntry) error {
 	return n.store.QueueDigest(ctx, chatID, topicID, n.concurrentItem.GroupKey, n.concurrentItem.Block, n.concurrentItem.Keyword)
 }
 
@@ -737,11 +793,11 @@ type countingFailFirstDigestNotifier struct {
 	failChatID int64
 }
 
-func (n *countingFailFirstDigestNotifier) Notify(context.Context, int64, int, models.MatchResult, models.Vulnerability, []models.Ref) error {
+func (n *countingFailFirstDigestNotifier) Notify(context.Context, string, int64, int, models.MatchResult, models.Vulnerability, []models.Ref) error {
 	return nil
 }
 
-func (n *countingFailFirstDigestNotifier) NotifyDigest(_ context.Context, chatID int64, _ int, _ []models.DigestEntry) error {
+func (n *countingFailFirstDigestNotifier) NotifyDigest(_ context.Context, _ string, chatID int64, _ int, _ []models.DigestEntry) error {
 	if chatID == n.failChatID {
 		return errors.New("telegram is down")
 	}
